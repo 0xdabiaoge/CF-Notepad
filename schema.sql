@@ -1,6 +1,3 @@
-PRAGMA foreign_keys = ON;
-
--- 1. 系统与元数据
 CREATE TABLE IF NOT EXISTS app_meta (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL,
@@ -13,7 +10,6 @@ CREATE TABLE IF NOT EXISTS app_settings (
   updated_at TEXT NOT NULL
 );
 
--- 2. 用户与认证
 CREATE TABLE IF NOT EXISTS users (
   id TEXT PRIMARY KEY,
   username TEXT NOT NULL UNIQUE COLLATE NOCASE,
@@ -118,7 +114,6 @@ CREATE TABLE IF NOT EXISTS rate_limits (
   blocked_until TEXT
 );
 
--- 3. 笔记本与标签
 CREATE TABLE IF NOT EXISTS notebooks (
   id TEXT PRIMARY KEY,
   parent_id TEXT REFERENCES notebooks(id) ON DELETE SET NULL,
@@ -140,7 +135,6 @@ CREATE TABLE IF NOT EXISTS tags (
   updated_at TEXT NOT NULL
 );
 
--- 4. 笔记与全文检索
 CREATE TABLE IF NOT EXISTS notes (
   id TEXT PRIMARY KEY,
   notebook_id TEXT REFERENCES notebooks(id) ON DELETE SET NULL,
@@ -207,7 +201,6 @@ CREATE TABLE IF NOT EXISTS attachments (
 
 CREATE INDEX IF NOT EXISTS idx_attachments_note ON attachments(note_id, deleted_at);
 
--- 5. 生产力：模板、任务、提醒、视图与备份
 CREATE TABLE IF NOT EXISTS templates (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
