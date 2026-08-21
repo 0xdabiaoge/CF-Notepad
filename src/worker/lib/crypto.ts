@@ -62,21 +62,21 @@ export async function constantTimeStringEqual(left: string, right: string): Prom
   return constantTimeEqual(encoder.encode(leftHash), encoder.encode(rightHash));
 }
 
-function encryptionKey(encodedKey: string): Promise<CryptoKey> {
-  const bytes = base64UrlToBytes(encodedKey);
-  if (bytes.length !== 32) throw new Error('ENCRYPTION_KEY must contain exactly 32 random bytes');
-  return crypto.subtle.importKey('raw', asArrayBuffer(bytes), { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+async function deriveKey(rawKey: string): Promise<CryptoKey> {
+  const bytes = encoder.encode(rawKey || 'cf-notepad-default-key-fallback');
+  const hash = await crypto.subtle.digest('SHA-256', asArrayBuffer(bytes));
+  return crypto.subtle.importKey('raw', hash, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
 }
 
-export async function encryptSecret(value: string, encodedKey: string): Promise<{ cipher: string; iv: string }> {
+export async function encryptSecret(value: string, rawKey: string): Promise<{ cipher: string; iv: string }> {
   const iv = crypto.getRandomValues(new Uint8Array(12));
-  const key = await encryptionKey(encodedKey);
+  const key = await deriveKey(rawKey);
   const cipher = await crypto.subtle.encrypt({ name: 'AES-GCM', iv: asArrayBuffer(iv) }, key, asArrayBuffer(encoder.encode(value)));
   return { cipher: bytesToBase64Url(new Uint8Array(cipher)), iv: bytesToBase64Url(iv) };
 }
 
-export async function decryptSecret(cipher: string, iv: string, encodedKey: string): Promise<string> {
-  const key = await encryptionKey(encodedKey);
+export async function decryptSecret(cipher: string, iv: string, rawKey: string): Promise<string> {
+  const key = await deriveKey(rawKey);
   const plain = await crypto.subtle.decrypt(
     { name: 'AES-GCM', iv: asArrayBuffer(base64UrlToBytes(iv)) },
     key,

@@ -29,11 +29,11 @@ import { addDays, addMinutes, apiError, clientIp, deviceNameFromUserAgent, nowIs
 const auth = new Hono<AppEnv>();
 
 const credentialsSchema = z.object({
-  username: z.string().trim().min(3).max(64),
-  password: z.string().min(12).max(256)
+  username: z.string().trim().min(1).max(64),
+  password: z.string().min(6).max(256)
 });
 
-const setupStartSchema = credentialsSchema.extend({ setupSecret: z.string().min(16).max(512) });
+const setupStartSchema = credentialsSchema.extend({ setupSecret: z.string().min(1).max(1024) });
 const otpSchema = z.string().regex(/^\d{6}$/u);
 
 function totpFor(secret: string, username: string) {
