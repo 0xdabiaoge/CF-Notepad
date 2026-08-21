@@ -26,7 +26,9 @@
 * **⚡ 生产力扩展**：
   * 每日笔记（Daily Notes）、闪念速记（Quick Capture）、内置模版库（周报/会议/读书笔记）。
   * 跨笔记聚合待办事项与定时提醒。
-* **☁️ 云原生零成本与高可用**：
+* **☁️ 云原生零代码修改部署**：
+  * 代码库完全解耦，**无需在代码中硬编码任何数据库 ID 或敏感密钥**。
+  * 所有数据库、存储桶绑定和加密密钥均通过 **Cloudflare 网页控制台（Dashboard）图形化添加**，开箱即用。
   * 前端 SPA + PWA 支持，可直接“添加到手机主屏幕”作为 App 使用。
   * **IndexedDB 离线缓存**：无网环境下自动保存本地离线草稿，恢复网络后自动无缝回传。
   * **R2 私有对象存储**：图片和附件直传 Cloudflare R2，严格通过鉴权流式下载。
@@ -36,12 +38,12 @@
 
 ## 🌐 Cloudflare 网页端 (Dashboard) 手动部署教程
 
-本教程适合**直接在 Cloudflare 网页控制台进行全图形化手动部署**。不需要复杂的服务器配置，跟着以下步骤即可轻松上线。
+本项目已做完全解耦，**无需修改仓库中的任何一行代码**，直接在 Cloudflare 网页控制台即可完成全流程部署。
 
 ### 📋 准备工作
 
-1. 登录 **[Cloudflare 控制台 (Dashboard)](https://dash.cloudflare.com/)**。
-2. 准备好本项目代码（可以先 Fork 或推送至你的 **GitHub 私有仓库**）。
+1. 注册并登录 **[Cloudflare 控制台](https://dash.cloudflare.com/)**。
+2. 将本项目 Fork 或推送到你自己的 **GitHub 仓库**。
 
 ---
 
@@ -51,7 +53,7 @@
 2. 点击右上角的 **Create database (创建数据库)**。
 3. **Database name (数据库名称)** 输入：`cf-notepad-db`，点击 **Create**。
 4. 创建完成后，页面会自动进入该数据库。切换到 **Console (控制台)** 标签页。
-5. 将本项目 [`migrations/`](migrations/) 文件夹下的 SQL 文件内容复制并粘贴到 Console 输入框中执行建表：
+5. 将本项目 [`migrations/`](migrations/) 文件夹下的 SQL 文件内容依次复制并粘贴到 Console 输入框中执行建表：
    * 打开 `migrations/0001_initial.sql`，复制全部内容，粘贴到 D1 控制台的输入框中，点击 **Execute (执行)**。
    * 依次打开 `migrations/0002_session_step_up.sql`、`migrations/0003_authenticator_changes.sql` 和 `migrations/0004_totp_replay_protection.sql` 粘贴并执行。
    * *(看到页面提示 query executed successfully 即表示数据库表结构初始化完毕)*。
@@ -67,29 +69,34 @@
 
 ---
 
-### 第三步：在网页端创建 Worker 应用
+### 第三步：在网页端创建 Worker 应用并关联 GitHub
 
 1. 在 Cloudflare 左侧导航栏点击 **Compute (Workers) & Pages**。
 2. 点击 **Create application (创建应用程序)** ➡️ 选择 **Workers** ➡️ 点击 **Create Worker**。
-3. 给你的 Worker 命名（例如 `cf-notepad`），点击页面底部的 **Deploy (部署)** 完成初始创建。
+3. 给你的 Worker 命名（例如 `cf-notepad`），点击底部的 **Deploy (部署)** 完成初始创建。
+4. 进入该 Worker 的概览页面，点击 **Builds (构建)** 或 **Deployments ➡️ Manage Builds**：
+   * 点击 **Connect a Git repository (连接 Git 仓库)**。
+   * 选择你的 GitHub 账号与 `CF-Notepad` 仓库。
+   * **Build command (构建命令)** 填写：`npm run build`
+   * 点击 **Save and Deploy (保存并部署)**。
 
 ---
 
-### 第四步：在 Worker 中配置资源绑定 (Bindings)
+### 第四步：在网页端手动绑定 D1 与 R2 资源 (Bindings)
 
-创建完 Worker 后，需要将前面创建的 D1 数据库和 R2 存储桶绑定到该 Worker 上：
+代码中无需写死任何 ID，直接在网页上添加对应绑定即可：
 
-1. 进入你刚刚创建的 `cf-notepad` Worker 页面，点击 **Settings (设置)** 选项卡。
-2. 在左侧菜单点击 **Bindings (绑定)**：
+1. 进入 `cf-notepad` Worker 页面，点击 **Settings (设置)** 选项卡。
+2. 在左侧子菜单点击 **Bindings (绑定)**：
    * **绑定 D1 数据库**：
      * 点击 **Add (添加)** ➡️ 选择 **D1 database**。
      * **Variable name (变量名称)**：必须填 `DB`（全大写）。
-     * **D1 database (选择数据库)**：选择在第一步创建的 `cf-notepad-db`。
+     * **D1 database (选择数据库)**：下拉选择在第一步创建的 `cf-notepad-db`。
      * 点击 **Save (保存)**。
    * **绑定 R2 存储桶**：
      * 点击 **Add (添加)** ➡️ 选择 **R2 bucket**。
      * **Variable name (变量名称)**：必须填 `FILES`（全大写）。
-     * **R2 bucket (选择存储桶)**：选择在第二步创建的 `cf-notepad-files`。
+     * **R2 bucket (选择存储桶)**：下拉选择在第二步创建的 `cf-notepad-files`。
      * 点击 **Save (保存)**。
 
 ---
@@ -110,7 +117,7 @@
 | `MAX_ATTACHMENT_BYTES` | `26214400` | 单个附件最大字节数（25MB） |
 
 #### 2. 添加加密机密 (Secrets)
-在同一页面的 **Secrets (机密)** 区域，点击 **Add**，分别添加以下 3 个加密机密（值在网页上会被加密隐藏）：
+在同一页面的 **Secrets (机密)** 区域，点击 **Add**，分别添加以下 3 个加密机密（值在网页上会被加密保存）：
 
 1. **`SETUP_SECRET`**：
    * 输入一个只有你自己知道的初始化口令（例如：`MyNotepad@2026!SetupPass`）。
@@ -121,45 +128,28 @@
    * 输入 32 字节随机密钥，用于加密数据备份包。
 
 > 💡 **如何生成 32 字节随机密钥？**  
-> 你可以在任意电脑的终端运行以下命令快速生成两串高强度密钥：  
+> 你可以在电脑终端运行以下命令快速生成两串高强度密钥：  
 > `node -e "console.log('ENCRYPTION_KEY:', require('crypto').randomBytes(32).toString('base64url')); console.log('BACKUP_KEY:', require('crypto').randomBytes(32).toString('base64url'));"`
 
-全部配置完成后，点击 **Deploy / Save** 保存。
+配置完成后，点击 **Deploy / Save** 保存。
 
 ---
 
 ### 第六步：在网页端设置定时触发器 (Cron Triggers)
 
-记事本需要定时清理过期会话并触发提醒：
+用于每日定时清理过期会话并触发提醒：
 
 1. 进入 `cf-notepad` Worker 的 **Settings (设置)** ➡️ **Triggers (触发器)**。
-2. 滚动到 **Cron Triggers (Cron 触发器)** 区域，点击 **Add Cron Trigger**。
+2. 找到 **Cron Triggers (Cron 触发器)** 区域，点击 **Add Cron Trigger**。
 3. 依次添加以下两条 Cron 规则：
    * 第一条：`15 3 * * *`（每天凌晨自动清理过期会话与垃圾数据）
    * 第二条：`*/15 * * * *`（每 15 分钟检查定时提醒）
 
 ---
 
-### 第七步：在网页端关联代码与构建 (Build & Deploy)
+### 第七步：首次访问并完成初始化绑定
 
-Cloudflare Workers 现已支持直接在网页控制台通过 Git 关联进行构建：
-
-1. 进入 `cf-notepad` Worker 页面，进入 **Builds**（或 **Deployments** ➡️ **Manage Builds**）。
-2. 点击 **Connect a Git repository (连接 Git 仓库)**。
-3. 选择你的 **GitHub 账号** 与存放本项目的 **私有仓库 (Private Repo)**。
-4. 在构建配置页填写：
-   * **Build command (构建命令)**：`npm run build`
-   * **Deploy command / Output directory**：选择默认或读取项目中的 `wrangler.toml`。
-5. 点击 **Save and Deploy (保存并部署)**。
-6. Cloudflare 将在云端自动拉取代码、安装依赖、编译前端并发布上线！
-
-> 💡 *提示：如果你在本地电脑已安装 Wrangler，也可以在本地执行 `npm run deploy`，它会自动将代码同步推送到该 Worker。*
-
----
-
-### 第八步：首次访问并完成初始化绑定
-
-1. 部署完成后，在 Worker 页面点击顶部给出的访问链接（形如 `https://cf-notepad.<你的子域>.workers.dev`）。
+1. 在 Worker 页面顶部点击访问链接（形如 `https://cf-notepad.<你的子域>.workers.dev`，或绑定的自定义域名）。
 2. 浏览器打开后会展示 **“初始化私人记事本”** 页面：
    * **部署初始化密钥**：输入在【第五步】中设置的 `SETUP_SECRET`。
    * **管理员账号**：输入你想设置的登录用户名。
@@ -175,7 +165,7 @@ Cloudflare Workers 现已支持直接在网页控制台通过 Git 关联进行�
 
 ---
 
-### 🛡️ 第九步：生产环境加固（强烈推荐）
+### 🛡️ 第八步：生产环境加固（强烈推荐）
 
 为了达到银行级的安全防护，建议在 Cloudflare 网页控制台完成以下加固：
 
@@ -198,10 +188,7 @@ cp .dev.vars.example .dev.vars
 
 # 2. 编辑 .dev.vars 填入本地测试用的随机密钥
 
-# 3. 应用本地 SQLite 数据库迁移
-npm run db:migrate:local
-
-# 4. 启动本地开发服务 (支持前端热重载与本地 Worker 模拟)
+# 3. 启动本地开发服务 (支持前端热重载与本地 Worker 模拟)
 npm run dev
 ```
 
