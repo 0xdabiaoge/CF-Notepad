@@ -1,0 +1,5 @@
+ENVIRONMENT=development
+SETUP_SECRET=replace-with-a-long-random-setup-secret
+ENCRYPTION_KEY=replace-with-base64-encoded-32-random-bytes
+BACKUP_KEY=replace-with-base64-encoded-32-random-bytes
+
