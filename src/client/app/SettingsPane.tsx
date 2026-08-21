@@ -143,20 +143,6 @@ function AppearanceTab({
       </div>
 
       <div className="settings-card-grid">
-        <div className="setting-card">
-          <label>
-            <strong>主题模式</strong>
-            <small>选择界面的亮色或暗色视觉风格</small>
-            <select
-              value={String(settings.theme ?? 'system')}
-              onChange={(e) => update('theme', e.target.value)}
-            >
-              <option value="system">跟随系统设置</option>
-              <option value="light">浅色明亮 (Light)</option>
-              <option value="dark">深色夜间 (Dark)</option>
-            </select>
-          </label>
-        </div>
 
         <div className="setting-card">
           <label>

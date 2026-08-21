@@ -7,6 +7,13 @@
     <meta name="robots" content="noindex, nofollow, noarchive" />
     <link rel="icon" href="/favicon.svg" />
     <title>CF Notepad</title>
+    <script>
+      (function() {
+        var t = localStorage.getItem('cfnp_theme') || (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+        document.documentElement.setAttribute('data-theme', t);
+        if (t === 'dark') document.documentElement.classList.add('dark');
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>

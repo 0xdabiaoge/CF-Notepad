@@ -1,13 +1,14 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Archive, Bell, BookOpen, CalendarDays, CheckSquare, ChevronDown, FilePlus2, Folder, FolderPlus,
-  Heart, Inbox, ListFilter, LogOut, Menu, MoreHorizontal, NotebookPen, Pin, Plus, Search, Settings,
-  Tag as TagIcon, Trash2, X, Zap, FileText
+  Heart, Inbox, ListFilter, LogOut, Menu, Moon, MoreHorizontal, NotebookPen, Pin, Plus, Search, Settings,
+  Sun, Tag as TagIcon, Trash2, X, Zap, FileText
 } from 'lucide-react';
 import { toast } from 'sonner';
 import type { Note, Notebook, NoteSummary, Tag } from '../../shared/types';
 import { api, jsonBody } from '../api';
 import { useAuth } from '../auth/AuthContext';
+import { useTheme } from '../theme';
 import { pendingDrafts, removeDraft } from '../offline';
 import { EditorPane } from './EditorPane';
 import { SettingsPane } from './SettingsPane';
@@ -30,6 +31,7 @@ const navItems: { id: ViewId; label: string; icon: typeof Inbox }[] = [
 
 export function NotepadApp() {
   const { user, logout } = useAuth();
+  const { theme, toggleTheme } = useTheme();
   const [view, setView] = useState<ViewId>('all');
   const [notebookId, setNotebookId] = useState<string | null>(null);
   const [tagId, setTagId] = useState<string | null>(null);
@@ -167,7 +169,16 @@ export function NotepadApp() {
       <div className="sidebar-footer">
         <button className={view === 'settings' ? 'active' : ''} onClick={() => chooseView('settings')}><Settings size={17} />设置</button>
         <button onClick={() => void logout()}><LogOut size={17} />退出登录</button>
-        <span className="account-name">{user?.username}</span>
+        <div className="account-row">
+          <span className="account-name">{user?.username}</span>
+          <button
+            className="icon-button theme-toggle-btn"
+            onClick={toggleTheme}
+            title={theme === 'dark' ? '切换为明亮模式' : '切换为夜间模式'}
+          >
+            {theme === 'dark' ? <Sun size={16} /> : <Moon size={16} />}
+          </button>
+        </div>
       </div>
     </aside>
 
