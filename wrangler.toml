@@ -6,3 +6,13 @@ compatibility_date = "2026-08-01"
 directory = "./dist"
 binding = "ASSETS"
 not_found_handling = "single-page-application"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "cf-notepad-db"
+database_id = "7f1ed976-500d-47f0-8f88-39f80e35a6c3"
+migrations_dir = "migrations"
+
+[[r2_buckets]]
+binding = "FILES"
+bucket_name = "cf-notepad-files"
