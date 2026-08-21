@@ -10,7 +10,7 @@ not_found_handling = "single-page-application"
 [[d1_databases]]
 binding = "DB"
 database_name = "cf-notepad-db"
-database_id = "7f1ed976-500d-47f0-8f88-39f80e35a6c3"
+database_id = "a7bce160-4efa-492b-b175-628c317baace"
 migrations_dir = "migrations"
 
 [[r2_buckets]]
