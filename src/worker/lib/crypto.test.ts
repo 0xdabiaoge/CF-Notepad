@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { decryptSecret, encryptSecret, generateRecoveryCodes, hashPassword, randomToken, sha256, verifyPassword } from './crypto';
+import { decryptSecret, encryptSecret, hashAnswer, hashPassword, randomToken, sha256, verifyAnswer, verifyPassword } from './crypto';
 
-const key = 'MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDE';
+const key = 'custom-key-phrase-123';
 
 describe('security primitives', () => {
   it('hashes and verifies passwords with Argon2id', async () => {
@@ -11,19 +11,23 @@ describe('security primitives', () => {
     await expect(verifyPassword(encoded, 'wrong password')).resolves.toBe(false);
   }, 30_000);
 
-  it('encrypts application secrets with authenticated encryption', async () => {
-    const encrypted = await encryptSecret('JBSWY3DPEHPK3PXP', key);
-    expect(encrypted.cipher).not.toContain('JBSWY3DPEHPK3PXP');
-    await expect(decryptSecret(encrypted.cipher, encrypted.iv, key)).resolves.toBe('JBSWY3DPEHPK3PXP');
+  it('hashes and verifies security question answers with normalization', async () => {
+    const hash = await hashAnswer('  Beijing  ');
+    await expect(verifyAnswer(hash, 'beijing')).resolves.toBe(true);
+    await expect(verifyAnswer(hash, 'BEIJING')).resolves.toBe(true);
+    await expect(verifyAnswer(hash, '  Beijing  ')).resolves.toBe(true);
+    await expect(verifyAnswer(hash, 'shanghai')).resolves.toBe(false);
+  }, 30_000);
+
+  it('encrypts application secrets with authenticated encryption using arbitrary keys', async () => {
+    const encrypted = await encryptSecret('my-secret-content', key);
+    expect(encrypted.cipher).not.toContain('my-secret-content');
+    await expect(decryptSecret(encrypted.cipher, encrypted.iv, key)).resolves.toBe('my-secret-content');
   });
 
-  it('generates unique high-entropy tokens and recovery codes', async () => {
+  it('generates unique high-entropy tokens', async () => {
     const tokens = Array.from({ length: 100 }, () => randomToken());
     expect(new Set(tokens).size).toBe(tokens.length);
     expect((await sha256(tokens[0])).length).toBeGreaterThan(30);
-    const codes = generateRecoveryCodes();
-    expect(new Set(codes).size).toBe(10);
-    expect(codes.every((code) => /^[A-Z0-9]{4}(?:-[A-Z0-9]{4}){2}$/u.test(code))).toBe(true);
   });
 });
-

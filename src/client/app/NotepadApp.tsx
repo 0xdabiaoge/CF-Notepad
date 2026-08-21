@@ -148,7 +148,7 @@ export function NotepadApp() {
 
   const requiresList = !['settings', 'tasks', 'reminders', 'templates'].includes(view);
 
-  return <div className={`app-shell ${sidebarOpen ? 'sidebar-is-open' : ''} ${!listOpen ? 'mobile-editor-open' : ''}`}>
+  return <div className={`app-shell ${sidebarOpen ? 'sidebar-is-open' : ''} ${!listOpen ? 'mobile-editor-open' : ''} ${!requiresList ? 'wide-mode' : ''}`}>
     <aside className="sidebar">
       <div className="sidebar-brand"><span className="brand-mark small"><NotebookPen size={19} /></span><strong>CF Notepad</strong><button className="icon-button sidebar-close" onClick={() => setSidebarOpen(false)} title="关闭导航"><X size={18} /></button></div>
       <button className="button primary new-note" onClick={() => void createNote()}><Plus size={17} />新建笔记</button>
@@ -166,7 +166,7 @@ export function NotepadApp() {
       </div>
       <div className="sidebar-footer">
         <button className={view === 'settings' ? 'active' : ''} onClick={() => chooseView('settings')}><Settings size={17} />设置</button>
-        <button onClick={() => void logout(false)}><LogOut size={17} />退出登录</button>
+        <button onClick={() => void logout()}><LogOut size={17} />退出登录</button>
         <span className="account-name">{user?.username}</span>
       </div>
     </aside>

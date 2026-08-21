@@ -1,142 +1,375 @@
-import { useEffect, useState } from 'react';
-import QRCode from 'qrcode';
-import { KeyRound, Loader2, LockKeyhole, NotebookPen, ShieldCheck } from 'lucide-react';
+import { useState } from 'react';
+import { HelpCircle, KeyRound, Loader2, LockKeyhole, NotebookPen, Plus, ShieldCheck, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { api, ApiRequestError, jsonBody } from '../api';
 import { useAuth } from './AuthContext';
 
-interface SetupStart { setupToken: string; totpSecret: string; otpauthUri: string; expiresAt: string }
+export const PRESET_QUESTIONS = [
+  '我出生的城市是？',
+  '我第一只宠物的名字是？',
+  '我最喜欢的电影是？',
+  '我高中班主任的名字是？',
+  '我人生第一份工作的公司名称是？',
+  '我母亲的生日是哪一天？',
+  '我最喜欢的歌手或乐队是？'
+];
 
 export function AuthGate() {
   const { initialized } = useAuth();
   return initialized ? <LoginScreen /> : <SetupScreen />;
 }
 
-function AuthShell({ title, subtitle, children }: { title: string; subtitle: string; children: React.ReactNode }) {
-  return <main className="auth-page">
-    <section className="auth-panel">
-      <div className="brand-lockup"><span className="brand-mark"><NotebookPen size={24} /></span><span>CF Notepad</span></div>
-      <h1>{title}</h1>
-      <p>{subtitle}</p>
-      {children}
-    </section>
-  </main>;
+function AuthShell({
+  title,
+  subtitle,
+  children,
+  wide = false
+}: {
+  title: string;
+  subtitle: string;
+  children: React.ReactNode;
+  wide?: boolean;
+}) {
+  return (
+    <main className="auth-page">
+      <section className={`auth-panel ${wide ? 'auth-panel-wide' : ''}`}>
+        <div className="brand-lockup">
+          <span className="brand-mark">
+            <NotebookPen size={24} />
+          </span>
+          <span>CF Notepad</span>
+        </div>
+        <h1>{title}</h1>
+        <p>{subtitle}</p>
+        {children}
+      </section>
+    </main>
+  );
 }
 
 function SetupScreen() {
   const { acceptUser } = useAuth();
-  const [step, setStep] = useState<'account' | 'totp' | 'recovery'>('account');
   const [busy, setBusy] = useState(false);
-  const [form, setForm] = useState({ setupSecret: '', username: '', password: '', confirm: '' });
-  const [setup, setSetup] = useState<SetupStart | null>(null);
-  const [qr, setQr] = useState('');
-  const [code, setCode] = useState('');
-  const [recoveryCodes, setRecoveryCodes] = useState<string[]>([]);
-  const [pendingUser, setPendingUser] = useState<{ id: string; username: string; csrfToken: string } | null>(null);
+  const [form, setForm] = useState({
+    setupSecret: '',
+    username: 'admin',
+    password: '',
+    confirm: ''
+  });
 
-  useEffect(() => {
-    if (setup) void QRCode.toDataURL(setup.otpauthUri, { width: 220, margin: 1, color: { dark: '#111827', light: '#ffffff' } }).then(setQr);
-  }, [setup]);
+  const [questions, setQuestions] = useState<Array<{ question: string; answer: string }>>([
+    { question: PRESET_QUESTIONS[0], answer: '' },
+    { question: PRESET_QUESTIONS[1], answer: '' },
+    { question: PRESET_QUESTIONS[2], answer: '' }
+  ]);
 
-  async function start(event: React.FormEvent) {
-    event.preventDefault();
-    if (form.password !== form.confirm) return toast.error('两次输入的密码不一致');
-    setBusy(true);
-    try {
-      const result = await api<SetupStart>('/api/auth/setup/start', { method: 'POST', ...jsonBody(form) });
-      setSetup(result); setStep('totp');
-    } catch (error) { toast.error(error instanceof Error ? error.message : '初始化失败'); }
-    finally { setBusy(false); }
+  function updateQuestion(index: number, field: 'question' | 'answer', value: string) {
+    setQuestions((prev) => {
+      const next = [...prev];
+      next[index] = { ...next[index], [field]: value };
+      return next;
+    });
   }
 
-  async function complete(event: React.FormEvent) {
+  function addQuestion() {
+    if (questions.length >= 5) return;
+    const unusedPreset = PRESET_QUESTIONS.find((p) => !questions.some((q) => q.question === p)) || '';
+    setQuestions((prev) => [...prev, { question: unusedPreset, answer: '' }]);
+  }
+
+  function removeQuestion(index: number) {
+    if (questions.length <= 3) return;
+    setQuestions((prev) => prev.filter((_, i) => i !== index));
+  }
+
+  async function submitSetup(event: React.FormEvent) {
     event.preventDefault();
-    if (!setup) return;
+    if (form.password !== form.confirm) {
+      return toast.error('两次输入的管理员密码不一致');
+    }
+    if (questions.length < 3 || questions.length > 5) {
+      return toast.error('请设置 3 到 5 个安全问题');
+    }
+    for (let i = 0; i < questions.length; i++) {
+      if (!questions[i].question.trim()) return toast.error(`请填写第 ${i + 1} 个问题的题目`);
+      if (!questions[i].answer.trim()) return toast.error(`请填写第 ${i + 1} 个问题的答案`);
+    }
+
     setBusy(true);
     try {
-      const result = await api<{ recoveryCodes: string[]; user: { id: string; username: string; csrfToken: string } }>('/api/auth/setup/complete', {
-        method: 'POST', ...jsonBody({ setupToken: setup.setupToken, code })
+      const result = await api<{ user: { id: string; username: string; csrfToken: string } }>('/api/auth/setup', {
+        method: 'POST',
+        ...jsonBody({
+          setupSecret: form.setupSecret,
+          username: form.username,
+          password: form.password,
+          questions: questions.map((q) => ({ question: q.question.trim(), answer: q.answer.trim() }))
+        })
       });
-      setRecoveryCodes(result.recoveryCodes); setPendingUser(result.user); setStep('recovery');
-    } catch (error) { toast.error(error instanceof Error ? error.message : '验证失败'); }
-    finally { setBusy(false); }
+      toast.success('初始化成功，已自动登录！');
+      acceptUser(result.user);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : '初始化失败');
+    } finally {
+      setBusy(false);
+    }
   }
 
-  function downloadCodes() {
-    const blob = new Blob([`CF Notepad 恢复码\n\n${recoveryCodes.join('\n')}\n\n每个恢复码只能使用一次，请离线保存。`], { type: 'text/plain;charset=utf-8' });
-    const href = URL.createObjectURL(blob); const anchor = document.createElement('a'); anchor.href = href; anchor.download = 'cf-notepad-recovery-codes.txt'; anchor.click(); URL.revokeObjectURL(href);
-  }
+  return (
+    <AuthShell
+      title="初始化私人记事本"
+      subtitle="设置管理员账号密码及 3-5 个安全问答（登录时将随机抽取核验）。"
+      wide
+    >
+      <form onSubmit={submitSetup} className="form-stack">
+        <label>
+          部署初始化密钥 (SETUP_SECRET)
+          <input
+            type="password"
+            autoComplete="off"
+            value={form.setupSecret}
+            onChange={(e) => setForm({ ...form, setupSecret: e.target.value })}
+            placeholder="填写在 Cloudflare 设置的 SETUP_SECRET"
+            required
+          />
+        </label>
 
-  if (step === 'recovery') return <AuthShell title="保存恢复码" subtitle="恢复码只显示这一次，每个只能使用一次。">
-    <div className="recovery-grid">{recoveryCodes.map((item) => <code key={item}>{item}</code>)}</div>
-    <button className="button primary full" onClick={downloadCodes}>下载恢复码</button>
-    <button className="button full" onClick={() => pendingUser && acceptUser(pendingUser)}>我已妥善保存</button>
-  </AuthShell>;
+        <div className="form-row-2">
+          <label>
+            管理员账号
+            <input
+              autoComplete="username"
+              value={form.username}
+              onChange={(e) => setForm({ ...form, username: e.target.value })}
+              minLength={1}
+              required
+            />
+          </label>
+          <label>
+            管理员密码
+            <input
+              type="password"
+              autoComplete="new-password"
+              value={form.password}
+              onChange={(e) => setForm({ ...form, password: e.target.value })}
+              minLength={6}
+              placeholder="至少 6 位字符"
+              required
+            />
+          </label>
+        </div>
 
-  if (step === 'totp') return <AuthShell title="绑定身份验证器" subtitle="使用 Google Authenticator 扫描二维码，然后输入当前验证码。">
-    <form onSubmit={complete} className="form-stack">
-      <div className="qr-wrap">{qr ? <img src={qr} alt="TOTP 二维码" /> : <Loader2 className="spin" />}</div>
-      <details><summary>无法扫描？查看密钥</summary><code className="secret-code">{setup?.totpSecret}</code></details>
-      <label>6位验证码<input inputMode="numeric" autoComplete="one-time-code" value={code} onChange={(event) => setCode(event.target.value.replace(/\D/gu, '').slice(0, 6))} required pattern="\d{6}" autoFocus /></label>
-      <button className="button primary full" disabled={busy || code.length !== 6}>{busy && <Loader2 size={16} className="spin" />}完成初始化</button>
-    </form>
-  </AuthShell>;
+        <label>
+          确认管理员密码
+          <input
+            type="password"
+            autoComplete="new-password"
+            value={form.confirm}
+            onChange={(e) => setForm({ ...form, confirm: e.target.value })}
+            minLength={6}
+            required
+          />
+        </label>
 
-  return <AuthShell title="初始化私人记事本" subtitle="创建唯一的管理员账号，下一步将绑定身份验证器。">
-    <form onSubmit={start} className="form-stack">
-      <label>部署初始化密钥<input type="password" autoComplete="off" value={form.setupSecret} onChange={(event) => setForm({ ...form, setupSecret: event.target.value })} required /></label>
-      <label>管理员账号<input autoComplete="username" value={form.username} onChange={(event) => setForm({ ...form, username: event.target.value })} minLength={3} required /></label>
-      <label>管理员密码<input type="password" autoComplete="new-password" value={form.password} onChange={(event) => setForm({ ...form, password: event.target.value })} minLength={12} required /></label>
-      <label>确认密码<input type="password" autoComplete="new-password" value={form.confirm} onChange={(event) => setForm({ ...form, confirm: event.target.value })} minLength={12} required /></label>
-      <button className="button primary full" disabled={busy}>{busy && <Loader2 size={16} className="spin" />}继续</button>
-    </form>
-  </AuthShell>;
+        <div className="auth-section-divider">
+          <span>安全问答设置（共 {questions.length} 个，最少 3 个，最多 5 个）</span>
+        </div>
+
+        <div className="questions-form-list">
+          {questions.map((q, index) => (
+            <div key={index} className="question-input-card">
+              <div className="question-card-header">
+                <strong>问题 {index + 1}</strong>
+                {questions.length > 3 && (
+                  <button
+                    type="button"
+                    className="icon-button danger"
+                    onClick={() => removeQuestion(index)}
+                    title="删除此问题"
+                  >
+                    <Trash2 size={15} />
+                  </button>
+                )}
+              </div>
+              <div className="question-fields">
+                <input
+                  value={q.question}
+                  onChange={(e) => updateQuestion(index, 'question', e.target.value)}
+                  placeholder="输入或选择安全问题"
+                  list={`preset-questions-${index}`}
+                  required
+                />
+                <datalist id={`preset-questions-${index}`}>
+                  {PRESET_QUESTIONS.map((p) => (
+                    <option key={p} value={p} />
+                  ))}
+                </datalist>
+                <input
+                  value={q.answer}
+                  onChange={(e) => updateQuestion(index, 'answer', e.target.value)}
+                  placeholder="该问题的正确答案（不区分大小写）"
+                  required
+                />
+              </div>
+            </div>
+          ))}
+        </div>
+
+        {questions.length < 5 && (
+          <button type="button" className="button dashed full" onClick={addQuestion}>
+            <Plus size={15} /> 添加第 {questions.length + 1} 个安全问题
+          </button>
+        )}
+
+        <button className="button primary full" disabled={busy}>
+          {busy ? <Loader2 size={16} className="spin" /> : <ShieldCheck size={16} />}
+          完成初始化并进入记事本
+        </button>
+      </form>
+    </AuthShell>
+  );
 }
 
 function LoginScreen() {
   const { acceptUser } = useAuth();
   const [busy, setBusy] = useState(false);
-  const [credentials, setCredentials] = useState({ username: '', password: '' });
-  const [challenge, setChallenge] = useState('');
-  const [code, setCode] = useState('');
-  const [deviceName, setDeviceName] = useState('');
+  const [credentials, setCredentials] = useState({ username: 'admin', password: '' });
+  const [challenge, setChallenge] = useState<{
+    token: string;
+    question: { id: string; question: string };
+  } | null>(null);
+  const [answer, setAnswer] = useState('');
 
-  async function login(event: React.FormEvent) {
-    event.preventDefault(); setBusy(true);
+  async function handleLogin(event: React.FormEvent) {
+    event.preventDefault();
+    setBusy(true);
     try {
-      const result = await api<{ requiresTotp: boolean; challenge?: string; user?: { id: string; username: string; csrfToken: string } }>('/api/auth/login', { method: 'POST', ...jsonBody(credentials) });
-      if (result.requiresTotp && result.challenge) setChallenge(result.challenge);
-      else if (result.user) acceptUser(result.user);
-    } catch (error) { toast.error(error instanceof ApiRequestError ? error.message : '登录失败'); }
-    finally { setBusy(false); }
+      const result = await api<{
+        requiresQuestion: boolean;
+        challengeToken?: string;
+        question?: { id: string; question: string };
+        user?: { id: string; username: string; csrfToken: string };
+      }>('/api/auth/login', {
+        method: 'POST',
+        ...jsonBody(credentials)
+      });
+
+      if (result.requiresQuestion && result.challengeToken && result.question) {
+        setChallenge({ token: result.challengeToken, question: result.question });
+        setAnswer('');
+      } else if (result.user) {
+        toast.success('登录成功');
+        acceptUser(result.user);
+      }
+    } catch (error) {
+      toast.error(error instanceof ApiRequestError ? error.message : '登录失败');
+    } finally {
+      setBusy(false);
+    }
   }
 
-  async function verify(event: React.FormEvent) {
-    event.preventDefault(); setBusy(true);
+  async function handleVerifyQuestion(event: React.FormEvent) {
+    event.preventDefault();
+    if (!challenge) return;
+    setBusy(true);
     try {
-      const result = await api<{ user: { id: string; username: string; csrfToken: string } }>('/api/auth/login/totp', { method: 'POST', ...jsonBody({ challenge, code, deviceName }) });
+      const result = await api<{ user: { id: string; username: string; csrfToken: string } }>(
+        '/api/auth/login/challenge',
+        {
+          method: 'POST',
+          ...jsonBody({
+            challengeToken: challenge.token,
+            questionId: challenge.question.id,
+            answer: answer.trim()
+          })
+        }
+      );
+      toast.success('安全验证通过，登录成功');
       acceptUser(result.user);
-    } catch (error) { toast.error(error instanceof Error ? error.message : '验证失败'); }
-    finally { setBusy(false); }
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : '安全问题验证失败');
+    } finally {
+      setBusy(false);
+    }
   }
 
-  if (challenge) return <AuthShell title="验证新设备" subtitle="此浏览器尚未受信任，请输入身份验证器中的验证码。">
-    <form onSubmit={verify} className="form-stack">
-      <div className="auth-symbol"><ShieldCheck size={30} /></div>
-      <label>设备名称（可选）<input value={deviceName} onChange={(event) => setDeviceName(event.target.value)} placeholder="例如：办公室电脑" /></label>
-      <label>6位验证码<input inputMode="numeric" autoComplete="one-time-code" value={code} onChange={(event) => setCode(event.target.value.replace(/\D/gu, '').slice(0, 6))} required autoFocus /></label>
-      <button className="button primary full" disabled={busy || code.length !== 6}>{busy && <Loader2 size={16} className="spin" />}验证并信任此设备</button>
-      <button type="button" className="button text full" onClick={() => { setChallenge(''); setCode(''); }}>返回账号登录</button>
-    </form>
-  </AuthShell>;
+  if (challenge) {
+    return (
+      <AuthShell title="安全问题验证" subtitle="已验证账号密码，请回答系统随机抽取的安全问题。">
+        <form onSubmit={handleVerifyQuestion} className="form-stack">
+          <div className="auth-symbol">
+            <ShieldCheck size={28} />
+          </div>
 
-  return <AuthShell title="登录私人记事本" subtitle="可信设备只需验证管理员密码。">
-    <form onSubmit={login} className="form-stack">
-      <div className="auth-symbol"><LockKeyhole size={30} /></div>
-      <label>管理员账号<input autoComplete="username" value={credentials.username} onChange={(event) => setCredentials({ ...credentials, username: event.target.value })} required autoFocus /></label>
-      <label>管理员密码<input type="password" autoComplete="current-password" value={credentials.password} onChange={(event) => setCredentials({ ...credentials, password: event.target.value })} required /></label>
-      <button className="button primary full" disabled={busy}>{busy ? <Loader2 size={16} className="spin" /> : <KeyRound size={16} />}登录</button>
-    </form>
-  </AuthShell>;
+          <div className="security-question-banner">
+            <span className="question-badge">
+              <HelpCircle size={14} /> 随机抽取问题
+            </span>
+            <p className="question-prompt">{challenge.question.question}</p>
+          </div>
+
+          <label>
+            问题答案
+            <input
+              value={answer}
+              onChange={(e) => setAnswer(e.target.value)}
+              placeholder="请输入对应答案（不区分大小写）"
+              autoFocus
+              required
+            />
+          </label>
+
+          <button className="button primary full" disabled={busy || !answer.trim()}>
+            {busy ? <Loader2 size={16} className="spin" /> : <KeyRound size={16} />}
+            验证答案并登录
+          </button>
+
+          <button
+            type="button"
+            className="button text full"
+            onClick={() => {
+              setChallenge(null);
+              setAnswer('');
+            }}
+          >
+            返回重新输入密码
+          </button>
+        </form>
+      </AuthShell>
+    );
+  }
+
+  return (
+    <AuthShell title="登录私人记事本" subtitle="输入管理员账号和密码以进入工作区。">
+      <form onSubmit={handleLogin} className="form-stack">
+        <div className="auth-symbol">
+          <LockKeyhole size={28} />
+        </div>
+        <label>
+          管理员账号
+          <input
+            autoComplete="username"
+            value={credentials.username}
+            onChange={(e) => setCredentials({ ...credentials, username: e.target.value })}
+            required
+            autoFocus
+          />
+        </label>
+        <label>
+          管理员密码
+          <input
+            type="password"
+            autoComplete="current-password"
+            value={credentials.password}
+            onChange={(e) => setCredentials({ ...credentials, password: e.target.value })}
+            required
+          />
+        </label>
+        <button className="button primary full" disabled={busy}>
+          {busy ? <Loader2 size={16} className="spin" /> : <KeyRound size={16} />}
+          下一步（验证安全问答）
+        </button>
+      </form>
+    </AuthShell>
+  );
 }
-

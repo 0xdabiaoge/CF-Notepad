@@ -1,30 +1,27 @@
 import { Hono } from 'hono';
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
-import * as OTPAuth from 'otpauth';
 import { z } from 'zod';
 import type { AppEnv } from '../lib/auth';
 import {
   checkRateLimit,
   createSession,
-  deviceCookieName,
-  hasRecentStepUp,
   logAuthEvent,
   readSession,
   requireAuth,
   requireCsrf,
+  revokeAllSessions,
   sessionCookieName
 } from '../lib/auth';
 import {
   constantTimeStringEqual,
-  decryptSecret,
-  encryptSecret,
-  generateRecoveryCodes,
+  hashAnswer,
   hashPassword,
   randomToken,
   sha256,
+  verifyAnswer,
   verifyPassword
 } from '../lib/crypto';
-import { addDays, addMinutes, apiError, clientIp, deviceNameFromUserAgent, nowIso, userAgent } from '../lib/http';
+import { addMinutes, apiError, clientIp, nowIso, userAgent } from '../lib/http';
 
 const auth = new Hono<AppEnv>();
 
@@ -33,404 +30,372 @@ const credentialsSchema = z.object({
   password: z.string().min(6).max(256)
 });
 
-const setupStartSchema = credentialsSchema.extend({ setupSecret: z.string().min(1).max(1024) });
-const otpSchema = z.string().regex(/^\d{6}$/u);
+const questionItemSchema = z.object({
+  question: z.string().trim().min(2, '问题至少2个字').max(100, '问题最多100字'),
+  answer: z.string().trim().min(1, '答案不能为空').max(100, '答案最多100字')
+});
 
-function totpFor(secret: string, username: string) {
-  return new OTPAuth.TOTP({
-    issuer: 'CF Notepad',
-    label: username,
-    algorithm: 'SHA1',
-    digits: 6,
-    period: 30,
-    secret: OTPAuth.Secret.fromBase32(secret)
-  });
-}
+const setupSchema = credentialsSchema.extend({
+  setupSecret: z.string().min(1).max(1024),
+  questions: z.array(questionItemSchema).min(3, '至少设置3个安全问题').max(5, '最多设置5个安全问题')
+});
 
-function totpCounter(secret: string, username: string, token: string): number | null {
-  const delta = totpFor(secret, username).validate({ token, window: 1 });
-  return delta === null ? null : OTPAuth.TOTP.counter() + delta;
-}
+const updateQuestionsSchema = z.object({
+  password: z.string().min(1),
+  questions: z.array(questionItemSchema).min(3, '至少设置3个安全问题').max(5, '最多设置5个安全问题')
+});
 
-async function verifyTotp(secret: string, username: string, token: string): Promise<boolean> {
-  return totpCounter(secret, username, token) !== null;
-}
-
-async function authenticatorSecret(env: Env, userId: string): Promise<string | null> {
-  const row = await env.DB.prepare('SELECT secret_cipher, secret_iv FROM authenticators WHERE user_id = ?')
-    .bind(userId).first<{ secret_cipher: string; secret_iv: string }>();
-  return row ? decryptSecret(row.secret_cipher, row.secret_iv, env.ENCRYPTION_KEY) : null;
-}
-
-async function consumeUserTotp(env: Env, userId: string, username: string, token: string): Promise<boolean> {
-  const secret = await authenticatorSecret(env, userId);
-  if (!secret) return false;
-  const counter = totpCounter(secret, username, token);
-  if (counter === null) return false;
-  const result = await env.DB.prepare(
-    'UPDATE authenticators SET last_used_counter = ? WHERE user_id = ? AND (last_used_counter IS NULL OR last_used_counter < ?)'
-  ).bind(counter, userId, counter).run();
-  return result.meta.changes === 1;
-}
-
-async function replaceRecoveryCodes(env: Env, userId: string): Promise<string[]> {
-  const codes = generateRecoveryCodes();
-  const now = nowIso();
-  const statements = [env.DB.prepare('DELETE FROM recovery_codes WHERE user_id = ?').bind(userId)];
-  for (const code of codes) {
-    statements.push(env.DB.prepare('INSERT INTO recovery_codes (id, user_id, code_hash, created_at) VALUES (?, ?, ?, ?)')
-      .bind(crypto.randomUUID(), userId, await sha256(code.replaceAll('-', '').toUpperCase()), now));
-  }
-  await env.DB.batch(statements);
-  return codes;
-}
-
-async function createTrustedDevice(c: Parameters<typeof createSession>[0], userId: string, requestedName?: string) {
-  const rawToken = randomToken();
-  const tokenHash = await sha256(rawToken);
-  const now = new Date();
-  const days = Number(c.env.TRUSTED_DEVICE_DAYS || '90');
-  const agent = userAgent(c);
-  const name = (requestedName?.trim() || deviceNameFromUserAgent(agent)).slice(0, 80);
-  await c.env.DB.prepare(
-    `INSERT INTO trusted_devices (token_hash, user_id, name, user_agent, ip_prefix, created_at, last_used_at, expires_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-  ).bind(tokenHash, userId, name, agent, clientIp(c), now.toISOString(), now.toISOString(), addDays(now, days)).run();
-  setCookie(c, deviceCookieName(c.env), rawToken, {
-    httpOnly: true,
-    secure: c.env.ENVIRONMENT !== 'development',
-    sameSite: 'Strict',
-    path: '/',
-    maxAge: days * 86_400
-  });
-  return tokenHash;
-}
+const updatePasswordSchema = z.object({
+  currentPassword: z.string().min(1),
+  newPassword: z.string().min(6).max(256)
+});
 
 auth.get('/status', async (c) => {
   const initialized = Boolean(await c.env.DB.prepare("SELECT value FROM app_meta WHERE key = 'initialized'").first());
   const session = initialized ? await readSession(c) : null;
-  return c.json({ initialized, authenticated: Boolean(session), user: session ? { id: session.id, username: session.username, csrfToken: session.csrfToken } : null });
+  return c.json({
+    initialized,
+    authenticated: Boolean(session),
+    user: session ? { id: session.id, username: session.username, csrfToken: session.csrfToken } : null
+  });
 });
 
-auth.post('/setup/start', async (c) => {
-  if (!(await checkRateLimit(c, 'setup', 5, 30))) return apiError(c, 429, 'RATE_LIMITED', '尝试次数过多，请稍后再试');
+auth.post('/setup', async (c) => {
+  if (!(await checkRateLimit(c, 'setup', 5, 30))) {
+    return apiError(c, 429, 'RATE_LIMITED', '尝试次数过多，请稍后再试');
+  }
   if (await c.env.DB.prepare("SELECT value FROM app_meta WHERE key = 'initialized'").first()) {
     return apiError(c, 409, 'ALREADY_INITIALIZED', '系统已经完成初始化');
   }
-  const parsed = setupStartSchema.safeParse(await c.req.json().catch(() => null));
-  if (!parsed.success) return apiError(c, 422, 'INVALID_INPUT', '账号至少3个字符，密码至少12个字符');
+
+  const parsed = setupSchema.safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) {
+    const errorMsg = parsed.error.issues[0]?.message || '输入参数有误';
+    return apiError(c, 422, 'INVALID_INPUT', errorMsg);
+  }
+
   if (!(await constantTimeStringEqual(parsed.data.setupSecret, c.env.SETUP_SECRET))) {
     await logAuthEvent(c, 'setup_secret_failed', false);
-    return apiError(c, 403, 'SETUP_DENIED', '初始化凭证无效');
+    return apiError(c, 403, 'SETUP_DENIED', '初始化口令无效');
   }
-  const token = randomToken();
-  const tokenHash = await sha256(token);
-  const secret = new OTPAuth.Secret({ size: 20 }).base32;
-  const encrypted = await encryptSecret(secret, c.env.ENCRYPTION_KEY);
-  const passwordHash = await hashPassword(parsed.data.password);
-  const now = new Date();
-  await c.env.DB.prepare('DELETE FROM setup_attempts').run();
-  await c.env.DB.prepare(
-    `INSERT INTO setup_attempts (token_hash, username, password_hash, secret_cipher, secret_iv, expires_at, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`
-  ).bind(tokenHash, parsed.data.username, passwordHash, encrypted.cipher, encrypted.iv, addMinutes(now, 10), now.toISOString()).run();
-  const uri = totpFor(secret, parsed.data.username).toString();
-  return c.json({ setupToken: token, totpSecret: secret, otpauthUri: uri, expiresAt: addMinutes(now, 10) });
-});
 
-auth.post('/setup/complete', async (c) => {
-  const parsed = z.object({ setupToken: z.string().min(32), code: otpSchema }).safeParse(await c.req.json().catch(() => null));
-  if (!parsed.success) return apiError(c, 422, 'INVALID_INPUT', '请输入6位验证码');
-  if (await c.env.DB.prepare("SELECT value FROM app_meta WHERE key = 'initialized'").first()) {
-    return apiError(c, 409, 'ALREADY_INITIALIZED', '系统已经完成初始化');
+  // Ensure all questions are distinct
+  const uniqueQuestions = new Set(parsed.data.questions.map((q) => q.question.trim().toLowerCase()));
+  if (uniqueQuestions.size !== parsed.data.questions.length) {
+    return apiError(c, 422, 'DUPLICATE_QUESTIONS', '安全问题不能重复');
   }
-  const tokenHash = await sha256(parsed.data.setupToken);
-  const attempt = await c.env.DB.prepare('SELECT * FROM setup_attempts WHERE token_hash = ? AND expires_at > ?')
-    .bind(tokenHash, nowIso()).first<{ username: string; password_hash: string; secret_cipher: string; secret_iv: string }>();
-  if (!attempt) return apiError(c, 410, 'SETUP_EXPIRED', '初始化会话已过期，请重新开始');
-  const secret = await decryptSecret(attempt.secret_cipher, attempt.secret_iv, c.env.ENCRYPTION_KEY);
-  const setupCounter = totpCounter(secret, attempt.username, parsed.data.code);
-  if (setupCounter === null) {
-    await logAuthEvent(c, 'setup_totp_failed', false);
-    return apiError(c, 401, 'INVALID_TOTP', '验证码不正确');
-  }
+
   const userId = crypto.randomUUID();
-  const authenticatorId = crypto.randomUUID();
-  const inboxId = crypto.randomUUID();
+  const passwordHash = await hashPassword(parsed.data.password);
   const now = nowIso();
-  const codes = generateRecoveryCodes();
-  const deviceRaw = randomToken();
-  const deviceHash = await sha256(deviceRaw);
-  const sessionRaw = randomToken();
-  const sessionHash = await sha256(sessionRaw);
-  const csrfToken = randomToken();
-  const deviceDays = Number(c.env.TRUSTED_DEVICE_DAYS || '90');
-  const sessionIdleDays = Number(c.env.SESSION_IDLE_DAYS || '7');
-  const sessionAbsoluteDays = Number(c.env.SESSION_ABSOLUTE_DAYS || '30');
-  const agent = userAgent(c);
-  const ip = clientIp(c);
-  const builtInTemplates = [
-    ['空白笔记', '从一张干净的页面开始', JSON.stringify({ type: 'doc', content: [{ type: 'paragraph' }] })],
-    ['每日记录', '记录今天发生的事情', JSON.stringify({ type: 'doc', content: [{ type: 'heading', attrs: { level: 2 }, content: [{ type: 'text', text: '今天的重点' }] }, { type: 'paragraph' }, { type: 'heading', attrs: { level: 2 }, content: [{ type: 'text', text: '随手记录' }] }, { type: 'paragraph' }] })],
-    ['会议记录', '整理一次重要谈话', JSON.stringify({ type: 'doc', content: [{ type: 'heading', attrs: { level: 2 }, content: [{ type: 'text', text: '参与者与时间' }] }, { type: 'paragraph' }, { type: 'heading', attrs: { level: 2 }, content: [{ type: 'text', text: '讨论内容' }] }, { type: 'bulletList', content: [{ type: 'listItem', content: [{ type: 'paragraph' }] }] }, { type: 'heading', attrs: { level: 2 }, content: [{ type: 'text', text: '下一步' }] }, { type: 'taskList', content: [{ type: 'taskItem', attrs: { checked: false }, content: [{ type: 'paragraph' }] }] }] })],
-    ['项目记录', '持续跟踪一个个人项目', JSON.stringify({ type: 'doc', content: [{ type: 'heading', attrs: { level: 2 }, content: [{ type: 'text', text: '目标' }] }, { type: 'paragraph' }, { type: 'heading', attrs: { level: 2 }, content: [{ type: 'text', text: '进展' }] }, { type: 'paragraph' }, { type: 'heading', attrs: { level: 2 }, content: [{ type: 'text', text: '待办' }] }, { type: 'taskList', content: [{ type: 'taskItem', attrs: { checked: false }, content: [{ type: 'paragraph' }] }] }] })],
-    ['读书笔记', '沉淀一本书的观点', JSON.stringify({ type: 'doc', content: [{ type: 'heading', attrs: { level: 2 }, content: [{ type: 'text', text: '书名与作者' }] }, { type: 'paragraph' }, { type: 'heading', attrs: { level: 2 }, content: [{ type: 'text', text: '核心观点' }] }, { type: 'bulletList', content: [{ type: 'listItem', content: [{ type: 'paragraph' }] }] }, { type: 'heading', attrs: { level: 2 }, content: [{ type: 'text', text: '我的思考' }] }, { type: 'paragraph' }] })],
-    ['待办清单', '把想法变成可执行事项', JSON.stringify({ type: 'doc', content: [{ type: 'heading', attrs: { level: 2 }, content: [{ type: 'text', text: '待办事项' }] }, { type: 'taskList', content: [{ type: 'taskItem', attrs: { checked: false }, content: [{ type: 'paragraph' }] }, { type: 'taskItem', attrs: { checked: false }, content: [{ type: 'paragraph' }] }] }] })]
-  ];
+  const inboxId = crypto.randomUUID();
+
   const statements: D1PreparedStatement[] = [
     c.env.DB.prepare('INSERT INTO users (id, username, password_hash, created_at, updated_at) VALUES (?, ?, ?, ?, ?)')
-      .bind(userId, attempt.username, attempt.password_hash, now, now),
-    c.env.DB.prepare('INSERT INTO authenticators (id, user_id, secret_cipher, secret_iv, label, created_at, updated_at, last_used_counter) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
-      .bind(authenticatorId, userId, attempt.secret_cipher, attempt.secret_iv, attempt.username, now, now, setupCounter),
-    c.env.DB.prepare('INSERT INTO notebooks (id, name, color, sort_order, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?)')
-      .bind(inboxId, '收件箱', '#2563eb', now, now),
-    c.env.DB.prepare("INSERT INTO app_meta (key, value, updated_at) VALUES ('initialized', 'true', ?)").bind(now),
-    c.env.DB.prepare("INSERT INTO app_meta (key, value, updated_at) VALUES ('inbox_id', ?, ?)").bind(inboxId, now),
-    c.env.DB.prepare("INSERT INTO app_settings (key, value_json, updated_at) VALUES ('preferences', ?, ?)")
-      .bind(JSON.stringify({ theme: 'system', timezone: 'Asia/Shanghai', listDensity: 'standard', autoSaveMs: 800 }), now),
-    c.env.DB.prepare(
-      `INSERT INTO trusted_devices (token_hash, user_id, name, user_agent, ip_prefix, created_at, last_used_at, expires_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-    ).bind(deviceHash, userId, deviceNameFromUserAgent(agent), agent, ip, now, now, addDays(new Date(now), deviceDays)),
-    c.env.DB.prepare(
-      `INSERT INTO sessions (token_hash, user_id, csrf_token, user_agent, ip_prefix, created_at, last_seen_at, idle_expires_at, absolute_expires_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).bind(sessionHash, userId, csrfToken, agent, ip, now, now, addDays(new Date(now), sessionIdleDays), addDays(new Date(now), sessionAbsoluteDays)),
-    c.env.DB.prepare('DELETE FROM setup_attempts')
+      .bind(userId, parsed.data.username, passwordHash, now, now),
+    c.env.DB.prepare("INSERT INTO app_meta (key, value, updated_at) VALUES ('initialized', 'true', ?)")
+      .bind(now),
+    c.env.DB.prepare("INSERT INTO notebooks (id, parent_id, name, color, sort_order, is_archived, created_at, updated_at) VALUES (?, NULL, '收件箱', '#2563eb', 0, 0, ?, ?)")
+      .bind(inboxId, now, now)
   ];
-  for (const [templateName, description, contentJson] of builtInTemplates) {
-    statements.push(c.env.DB.prepare(
-      `INSERT INTO templates (id, name, description, content_json, tag_ids_json, is_builtin, sort_order, created_at, updated_at)
-       VALUES (?, ?, ?, ?, '[]', 1, ?, ?, ?)`
-    ).bind(crypto.randomUUID(), templateName, description, contentJson, statements.length, now, now));
+
+  for (let i = 0; i < parsed.data.questions.length; i++) {
+    const q = parsed.data.questions[i];
+    const qId = crypto.randomUUID();
+    const ansHash = await hashAnswer(q.answer);
+    statements.push(
+      c.env.DB.prepare('INSERT INTO security_questions (id, user_id, question, answer_hash, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+        .bind(qId, userId, q.question.trim(), ansHash, i, now, now)
+    );
   }
-  for (const code of codes) {
-    statements.push(c.env.DB.prepare('INSERT INTO recovery_codes (id, user_id, code_hash, created_at) VALUES (?, ?, ?, ?)')
-      .bind(crypto.randomUUID(), userId, await sha256(code.replaceAll('-', '').toUpperCase()), now));
-  }
+
   await c.env.DB.batch(statements);
-  setCookie(c, deviceCookieName(c.env), deviceRaw, { httpOnly: true, secure: c.env.ENVIRONMENT !== 'development', sameSite: 'Strict', path: '/', maxAge: deviceDays * 86_400 });
-  setCookie(c, sessionCookieName(c.env), sessionRaw, { httpOnly: true, secure: c.env.ENVIRONMENT !== 'development', sameSite: 'Strict', path: '/', maxAge: sessionAbsoluteDays * 86_400 });
-  await logAuthEvent(c, 'setup_completed', true);
-  return c.json({ recoveryCodes: codes, user: { id: userId, username: attempt.username, csrfToken } }, 201);
+  await logAuthEvent(c, 'system_initialized', true);
+
+  const { csrfToken } = await createSession(c, userId);
+  return c.json({ user: { id: userId, username: parsed.data.username, csrfToken } }, 201);
 });
 
 auth.post('/login', async (c) => {
-  if (!(await checkRateLimit(c, 'login', 8, 15))) return apiError(c, 429, 'RATE_LIMITED', '登录尝试过多，请稍后再试');
+  if (!(await checkRateLimit(c, 'login', 10, 15))) {
+    return apiError(c, 429, 'RATE_LIMITED', '尝试登录过于频繁，请稍后再试');
+  }
+
   const parsed = credentialsSchema.safeParse(await c.req.json().catch(() => null));
-  if (!parsed.success) return apiError(c, 401, 'INVALID_CREDENTIALS', '账号或密码不正确');
+  if (!parsed.success) {
+    return apiError(c, 422, 'INVALID_INPUT', '请输入账号和密码');
+  }
+
   const user = await c.env.DB.prepare('SELECT id, username, password_hash FROM users WHERE username = ? COLLATE NOCASE')
     .bind(parsed.data.username).first<{ id: string; username: string; password_hash: string }>();
+
   if (!user || !(await verifyPassword(user.password_hash, parsed.data.password))) {
-    await logAuthEvent(c, 'login_password_failed', false);
+    await logAuthEvent(c, 'login_password_failed', false, parsed.data.username);
     return apiError(c, 401, 'INVALID_CREDENTIALS', '账号或密码不正确');
   }
-  const deviceRaw = getCookie(c, deviceCookieName(c.env));
-  const deviceHash = deviceRaw ? await sha256(deviceRaw) : null;
-  const device = deviceHash ? await c.env.DB.prepare(
-    'SELECT token_hash FROM trusted_devices WHERE token_hash = ? AND user_id = ? AND revoked_at IS NULL AND expires_at > ?'
-  ).bind(deviceHash, user.id, nowIso()).first<{ token_hash: string }>() : null;
-  if (device) {
-    const now = new Date();
-    await c.env.DB.prepare('UPDATE trusted_devices SET last_used_at = ?, expires_at = ?, ip_prefix = ? WHERE token_hash = ?')
-      .bind(now.toISOString(), addDays(now, Number(c.env.TRUSTED_DEVICE_DAYS || '90')), clientIp(c), device.token_hash).run();
-    const session = await createSession(c, user.id);
-    await logAuthEvent(c, 'login_trusted_device', true);
-    return c.json({ requiresTotp: false, user: { id: user.id, username: user.username, csrfToken: session.csrfToken } });
+
+  // Get user's security questions
+  const questions = await c.env.DB.prepare('SELECT id, question FROM security_questions WHERE user_id = ? ORDER BY sort_order')
+    .bind(user.id).all<{ id: string; question: string }>();
+
+  if (!questions.results || questions.results.length === 0) {
+    // If no security questions configured, login directly
+    const { csrfToken } = await createSession(c, user.id);
+    await logAuthEvent(c, 'login_success', true);
+    return c.json({ requiresQuestion: false, user: { id: user.id, username: user.username, csrfToken } });
   }
-  const challenge = randomToken();
+
+  // Pick a random question
+  const randomIndex = Math.floor(Math.random() * questions.results.length);
+  const chosen = questions.results[randomIndex];
+
+  const challengeToken = randomToken();
+  const tokenHash = await sha256(challengeToken);
+  const now = new Date();
+
+  await c.env.DB.prepare('DELETE FROM login_challenges WHERE user_id = ? OR expires_at <= ?')
+    .bind(user.id, now.toISOString()).run();
+
   await c.env.DB.prepare(
-    'INSERT INTO login_challenges (token_hash, user_id, attempts, expires_at, created_at) VALUES (?, ?, 0, ?, ?)'
-  ).bind(await sha256(challenge), user.id, addMinutes(new Date(), 5), nowIso()).run();
-  return c.json({ requiresTotp: true, challenge, expiresIn: 300 });
+    'INSERT INTO login_challenges (token_hash, user_id, question_id, attempts, expires_at, created_at) VALUES (?, ?, ?, 0, ?, ?)'
+  ).bind(tokenHash, user.id, chosen.id, addMinutes(now, 10), now.toISOString()).run();
+
+  return c.json({
+    requiresQuestion: true,
+    challengeToken,
+    question: { id: chosen.id, question: chosen.question }
+  });
 });
 
-auth.post('/login/totp', async (c) => {
-  if (!(await checkRateLimit(c, 'totp', 8, 15))) return apiError(c, 429, 'RATE_LIMITED', '验证尝试过多，请稍后再试');
-  const parsed = z.object({ challenge: z.string().min(32), code: otpSchema, deviceName: z.string().max(80).optional() })
-    .safeParse(await c.req.json().catch(() => null));
-  if (!parsed.success) return apiError(c, 422, 'INVALID_INPUT', '请输入6位验证码');
-  const challengeHash = await sha256(parsed.data.challenge);
-  const row = await c.env.DB.prepare(
-    `SELECT lc.user_id, lc.attempts, u.username FROM login_challenges lc JOIN users u ON u.id = lc.user_id
-     WHERE lc.token_hash = ? AND lc.expires_at > ?`
-  ).bind(challengeHash, nowIso()).first<{ user_id: string; attempts: number; username: string }>();
-  if (!row || row.attempts >= 5) return apiError(c, 401, 'CHALLENGE_EXPIRED', '登录验证已过期，请重新登录');
-  if (!(await consumeUserTotp(c.env, row.user_id, row.username, parsed.data.code))) {
-    await c.env.DB.prepare('UPDATE login_challenges SET attempts = attempts + 1 WHERE token_hash = ?').bind(challengeHash).run();
-    await logAuthEvent(c, 'login_totp_failed', false);
-    return apiError(c, 401, 'INVALID_TOTP', '验证码不正确');
+auth.post('/login/challenge', async (c) => {
+  if (!(await checkRateLimit(c, 'challenge', 10, 15))) {
+    return apiError(c, 429, 'RATE_LIMITED', '验证尝试过于频繁，请稍后再试');
   }
-  await c.env.DB.prepare('DELETE FROM login_challenges WHERE token_hash = ?').bind(challengeHash).run();
-  await createTrustedDevice(c, row.user_id, parsed.data.deviceName);
-  const session = await createSession(c, row.user_id);
-  await logAuthEvent(c, 'login_new_device', true);
-  return c.json({ user: { id: row.user_id, username: row.username, csrfToken: session.csrfToken } });
+
+  const parsed = z.object({
+    challengeToken: z.string().min(10),
+    questionId: z.string().min(1),
+    answer: z.string().trim().min(1, '请输入答案')
+  }).safeParse(await c.req.json().catch(() => null));
+
+  if (!parsed.success) {
+    return apiError(c, 422, 'INVALID_INPUT', '请输入安全问题答案');
+  }
+
+  const tokenHash = await sha256(parsed.data.challengeToken);
+  const challenge = await c.env.DB.prepare(
+    `SELECT c.token_hash, c.user_id, c.attempts, q.answer_hash, u.username
+       FROM login_challenges c
+       JOIN security_questions q ON q.id = c.question_id
+       JOIN users u ON u.id = c.user_id
+      WHERE c.token_hash = ? AND c.expires_at > ?`
+  ).bind(tokenHash, nowIso()).first<{
+    token_hash: string;
+    user_id: string;
+    attempts: number;
+    answer_hash: string;
+    username: string;
+  }>();
+
+  if (!challenge) {
+    return apiError(c, 410, 'CHALLENGE_EXPIRED', '验证会话已过期，请重新登录');
+  }
+
+  if (challenge.attempts >= 5) {
+    await c.env.DB.prepare('DELETE FROM login_challenges WHERE token_hash = ?').bind(tokenHash).run();
+    await logAuthEvent(c, 'challenge_locked', false);
+    return apiError(c, 429, 'TOO_MANY_ATTEMPTS', '安全问题错误次数过多，请重新登录');
+  }
+
+  const answerCorrect = await verifyAnswer(challenge.answer_hash, parsed.data.answer);
+  if (!answerCorrect) {
+    await c.env.DB.prepare('UPDATE login_challenges SET attempts = attempts + 1 WHERE token_hash = ?')
+      .bind(tokenHash).run();
+    await logAuthEvent(c, 'login_answer_failed', false);
+    return apiError(c, 401, 'INVALID_ANSWER', '安全问题答案不正确');
+  }
+
+  // Answer verified!
+  await c.env.DB.prepare('DELETE FROM login_challenges WHERE token_hash = ?').bind(tokenHash).run();
+  const { csrfToken } = await createSession(c, challenge.user_id);
+  await logAuthEvent(c, 'login_success', true);
+
+  return c.json({
+    user: { id: challenge.user_id, username: challenge.username, csrfToken }
+  });
 });
 
-auth.use('/secure/*', requireAuth, requireCsrf);
-
-auth.get('/secure/session', (c) => {
-  const user = c.get('user');
-  return c.json({ user: { id: user.id, username: user.username, csrfToken: user.csrfToken }, stepUpValid: hasRecentStepUp(user) });
-});
-
-auth.post('/secure/logout', async (c) => {
-  const user = c.get('user');
-  const body: { forgetDevice?: boolean } = await c.req.json<{ forgetDevice?: boolean }>().catch(() => ({}));
-  await c.env.DB.prepare('UPDATE sessions SET revoked_at = ? WHERE token_hash = ?').bind(nowIso(), user.sessionHash).run();
-  if (body.forgetDevice) {
-    const raw = getCookie(c, deviceCookieName(c.env));
-    if (raw) await c.env.DB.prepare('UPDATE trusted_devices SET revoked_at = ? WHERE token_hash = ?').bind(nowIso(), await sha256(raw)).run();
-    deleteCookie(c, deviceCookieName(c.env), { path: '/' });
+auth.post('/logout', async (c) => {
+  const token = getCookie(c, sessionCookieName(c.env));
+  if (token) {
+    const tokenHash = await sha256(token);
+    await c.env.DB.prepare('UPDATE sessions SET revoked_at = ? WHERE token_hash = ?').bind(nowIso(), tokenHash).run();
   }
   deleteCookie(c, sessionCookieName(c.env), { path: '/' });
   return c.json({ ok: true });
 });
 
-auth.post('/secure/reauth', async (c) => {
+// Secure management routes (require authentication + CSRF check)
+const secure = new Hono<AppEnv>();
+secure.use('*', requireAuth);
+secure.use('*', requireCsrf);
+
+// Get current questions list (questions text only, without answers)
+secure.get('/questions', async (c) => {
   const user = c.get('user');
-  const parsed = z.object({ password: z.string().min(1), code: z.string().min(6).max(32) }).safeParse(await c.req.json().catch(() => null));
-  if (!parsed.success) return apiError(c, 422, 'INVALID_INPUT', '请输入密码和验证码');
-  const account = await c.env.DB.prepare('SELECT password_hash FROM users WHERE id = ?').bind(user.id).first<{ password_hash: string }>();
-  if (!account || !(await verifyPassword(account.password_hash, parsed.data.password))) {
-    await logAuthEvent(c, 'step_up_failed', false, 'password');
-    return apiError(c, 401, 'INVALID_CREDENTIALS', '验证失败');
+  const questions = await c.env.DB.prepare(
+    'SELECT id, question, sort_order, created_at FROM security_questions WHERE user_id = ? ORDER BY sort_order'
+  ).bind(user.id).all();
+  return c.json({ questions: questions.results || [] });
+});
+
+// Update security questions -> FORCE LOGOUT ALL SESSIONS
+secure.put('/questions', async (c) => {
+  const user = c.get('user');
+  const parsed = updateQuestionsSchema.safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) {
+    const errorMsg = parsed.error.issues[0]?.message || '输入参数有误';
+    return apiError(c, 422, 'INVALID_INPUT', errorMsg);
   }
-  const compactCode = parsed.data.code.replaceAll('-', '').toUpperCase();
-  let valid = false;
-  if (/^\d{6}$/u.test(compactCode)) {
-    valid = await consumeUserTotp(c.env, user.id, user.username, compactCode);
-  } else {
-    const codeHash = await sha256(compactCode);
-    const recovery = await c.env.DB.prepare('SELECT id FROM recovery_codes WHERE user_id = ? AND code_hash = ? AND used_at IS NULL')
-      .bind(user.id, codeHash).first<{ id: string }>();
-    if (recovery) {
-      valid = true;
-      await c.env.DB.prepare('UPDATE recovery_codes SET used_at = ? WHERE id = ?').bind(nowIso(), recovery.id).run();
-      await logAuthEvent(c, 'recovery_code_used', true);
-    }
+
+  // Verify current password
+  const row = await c.env.DB.prepare('SELECT password_hash FROM users WHERE id = ?')
+    .bind(user.id).first<{ password_hash: string }>();
+  if (!row || !(await verifyPassword(row.password_hash, parsed.data.password))) {
+    await logAuthEvent(c, 'questions_update_password_failed', false);
+    return apiError(c, 401, 'INVALID_PASSWORD', '当前密码不正确，无法修改安全问题');
   }
-  if (!valid) {
-    await logAuthEvent(c, 'step_up_failed', false, 'otp');
-    return apiError(c, 401, 'INVALID_TOTP', '验证失败');
+
+  const uniqueQuestions = new Set(parsed.data.questions.map((q) => q.question.trim().toLowerCase()));
+  if (uniqueQuestions.size !== parsed.data.questions.length) {
+    return apiError(c, 422, 'DUPLICATE_QUESTIONS', '安全问题不能重复');
   }
+
   const now = nowIso();
-  await c.env.DB.prepare('UPDATE sessions SET step_up_at = ? WHERE token_hash = ?').bind(now, user.sessionHash).run();
-  await logAuthEvent(c, 'step_up_completed', true);
-  return c.json({ ok: true, validUntil: addMinutes(new Date(), 10) });
+  const statements: D1PreparedStatement[] = [
+    c.env.DB.prepare('DELETE FROM security_questions WHERE user_id = ?').bind(user.id)
+  ];
+
+  for (let i = 0; i < parsed.data.questions.length; i++) {
+    const q = parsed.data.questions[i];
+    const qId = crypto.randomUUID();
+    const ansHash = await hashAnswer(q.answer);
+    statements.push(
+      c.env.DB.prepare(
+        'INSERT INTO security_questions (id, user_id, question, answer_hash, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+      ).bind(qId, user.id, q.question.trim(), ansHash, i, now, now)
+    );
+  }
+
+  await c.env.DB.batch(statements);
+  await logAuthEvent(c, 'security_questions_updated', true);
+
+  // Force revoke all active sessions for this user!
+  await revokeAllSessions(c, user.id);
+
+  return c.json({
+    success: true,
+    message: '安全问题设置成功，已强制退出所有会话，请使用新问题重新登录'
+  });
 });
 
-auth.get('/secure/devices', async (c) => {
+// Update password -> FORCE LOGOUT ALL SESSIONS
+secure.post('/password', async (c) => {
   const user = c.get('user');
-  const currentRaw = getCookie(c, deviceCookieName(c.env));
-  const currentHash = currentRaw ? await sha256(currentRaw) : '';
-  const rows = await c.env.DB.prepare(
-    `SELECT token_hash, name, user_agent, ip_prefix, created_at, last_used_at, expires_at
-     FROM trusted_devices WHERE user_id = ? AND revoked_at IS NULL AND expires_at > ? ORDER BY last_used_at DESC`
-  ).bind(user.id, nowIso()).all<Record<string, string>>();
-  return c.json({ devices: rows.results.map((row) => ({
-    tokenHash: row.token_hash, name: row.name, userAgent: row.user_agent, ipPrefix: row.ip_prefix,
-    createdAt: row.created_at, lastUsedAt: row.last_used_at, expiresAt: row.expires_at, current: row.token_hash === currentHash
-  })) });
-});
+  const parsed = updatePasswordSchema.safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) {
+    return apiError(c, 422, 'INVALID_INPUT', '新密码至少6个字符');
+  }
 
-auth.delete('/secure/devices/:tokenHash', async (c) => {
-  const user = c.get('user');
-  if (!hasRecentStepUp(user)) return apiError(c, 403, 'STEP_UP_REQUIRED', '此操作需要重新验证身份');
-  const tokenHash = c.req.param('tokenHash');
-  await c.env.DB.prepare('UPDATE trusted_devices SET revoked_at = ? WHERE token_hash = ? AND user_id = ?')
-    .bind(nowIso(), tokenHash, user.id).run();
-  const currentRaw = getCookie(c, deviceCookieName(c.env));
-  if (currentRaw && await sha256(currentRaw) === tokenHash) deleteCookie(c, deviceCookieName(c.env), { path: '/' });
-  await logAuthEvent(c, 'trusted_device_revoked', true);
-  return c.json({ ok: true });
-});
+  const row = await c.env.DB.prepare('SELECT password_hash FROM users WHERE id = ?')
+    .bind(user.id).first<{ password_hash: string }>();
+  if (!row || !(await verifyPassword(row.password_hash, parsed.data.currentPassword))) {
+    await logAuthEvent(c, 'password_change_failed', false);
+    return apiError(c, 401, 'INVALID_PASSWORD', '当前密码不正确');
+  }
 
-auth.get('/secure/sessions', async (c) => {
-  const user = c.get('user');
-  const rows = await c.env.DB.prepare(
-    `SELECT token_hash, user_agent, ip_prefix, created_at, last_seen_at, absolute_expires_at
-     FROM sessions WHERE user_id = ? AND revoked_at IS NULL AND absolute_expires_at > ? ORDER BY last_seen_at DESC`
-  ).bind(user.id, nowIso()).all<Record<string, string>>();
-  return c.json({ sessions: rows.results.map((row) => ({ ...row, current: row.token_hash === user.sessionHash })) });
-});
-
-auth.post('/secure/sessions/revoke-others', async (c) => {
-  const user = c.get('user');
-  if (!hasRecentStepUp(user)) return apiError(c, 403, 'STEP_UP_REQUIRED', '此操作需要重新验证身份');
-  await c.env.DB.prepare('UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND token_hash != ? AND revoked_at IS NULL')
-    .bind(nowIso(), user.id, user.sessionHash).run();
-  await logAuthEvent(c, 'other_sessions_revoked', true);
-  return c.json({ ok: true });
-});
-
-auth.get('/secure/events', async (c) => {
-  const rows = await c.env.DB.prepare(
-    'SELECT id, event_type, success, user_agent, ip_prefix, detail, created_at FROM auth_events ORDER BY created_at DESC LIMIT 200'
-  ).all<Record<string, string | number>>();
-  return c.json({ events: rows.results.map((row) => ({ ...row, success: Boolean(row.success) })) });
-});
-
-auth.post('/secure/password', async (c) => {
-  const user = c.get('user');
-  if (!hasRecentStepUp(user)) return apiError(c, 403, 'STEP_UP_REQUIRED', '此操作需要重新验证身份');
-  const parsed = z.object({ newPassword: z.string().min(12).max(256) }).safeParse(await c.req.json().catch(() => null));
-  if (!parsed.success) return apiError(c, 422, 'INVALID_INPUT', '新密码至少需要12个字符');
+  const newHash = await hashPassword(parsed.data.newPassword);
   await c.env.DB.prepare('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?')
-    .bind(await hashPassword(parsed.data.newPassword), nowIso(), user.id).run();
-  await c.env.DB.prepare('UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND token_hash != ? AND revoked_at IS NULL')
-    .bind(nowIso(), user.id, user.sessionHash).run();
-  await c.env.DB.prepare('UPDATE trusted_devices SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL').bind(nowIso(), user.id).run();
-  deleteCookie(c, deviceCookieName(c.env), { path: '/' });
+    .bind(newHash, nowIso(), user.id).run();
   await logAuthEvent(c, 'password_changed', true);
+
+  // Force revoke all sessions
+  await revokeAllSessions(c, user.id);
+
+  return c.json({
+    success: true,
+    message: '密码已修改，已注销所有会话，请重新登录'
+  });
+});
+
+// Get active sessions
+secure.get('/sessions', async (c) => {
+  const user = c.get('user');
+  const rows = await c.env.DB.prepare(
+    `SELECT token_hash, user_agent, ip_prefix, created_at, last_seen_at
+       FROM sessions
+      WHERE user_id = ? AND revoked_at IS NULL AND absolute_expires_at > ?
+      ORDER BY last_seen_at DESC`
+  ).bind(user.id, nowIso()).all<{
+    token_hash: string;
+    user_agent: string;
+    ip_prefix: string;
+    created_at: string;
+    last_seen_at: string;
+  }>();
+
+  const sessions = (rows.results || []).map((s) => ({
+    tokenHash: s.token_hash,
+    userAgent: s.user_agent,
+    ipPrefix: s.ip_prefix,
+    createdAt: s.created_at,
+    lastSeenAt: s.last_seen_at,
+    current: s.token_hash === user.sessionHash
+  }));
+
+  return c.json({ sessions });
+});
+
+// Revoke all other sessions
+secure.post('/sessions/revoke-others', async (c) => {
+  const user = c.get('user');
+  await c.env.DB.prepare(
+    'UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND token_hash != ? AND revoked_at IS NULL'
+  ).bind(nowIso(), user.id, user.sessionHash).run();
+  await logAuthEvent(c, 'sessions_revoked_others', true);
+  return c.json({ success: true, message: '其他设备会话已全部注销' });
+});
+
+// Step-up authentication for sensitive operations (Export, Backup)
+secure.post('/reauth', async (c) => {
+  const user = c.get('user');
+  const parsed = z.object({ password: z.string().min(1) }).safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) {
+    return apiError(c, 422, 'INVALID_INPUT', '请输入管理员密码');
+  }
+
+  const row = await c.env.DB.prepare('SELECT password_hash FROM users WHERE id = ?')
+    .bind(user.id).first<{ password_hash: string }>();
+  if (!row || !(await verifyPassword(row.password_hash, parsed.data.password))) {
+    await logAuthEvent(c, 'reauth_failed', false);
+    return apiError(c, 401, 'INVALID_PASSWORD', '密码不正确');
+  }
+
+  const now = nowIso();
+  await c.env.DB.prepare('UPDATE sessions SET step_up_at = ? WHERE token_hash = ?')
+    .bind(now, user.sessionHash).run();
+  await logAuthEvent(c, 'reauth_success', true);
   return c.json({ ok: true });
 });
 
-auth.post('/secure/authenticator/start', async (c) => {
-  const user = c.get('user');
-  if (!hasRecentStepUp(user)) return apiError(c, 403, 'STEP_UP_REQUIRED', '此操作需要重新验证身份');
-  const token = randomToken();
-  const secret = new OTPAuth.Secret({ size: 20 }).base32;
-  const encrypted = await encryptSecret(secret, c.env.ENCRYPTION_KEY);
-  await c.env.DB.prepare('DELETE FROM authenticator_changes WHERE user_id = ?').bind(user.id).run();
-  await c.env.DB.prepare(
-    'INSERT INTO authenticator_changes (token_hash, user_id, secret_cipher, secret_iv, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)'
-  ).bind(await sha256(token), user.id, encrypted.cipher, encrypted.iv, addMinutes(new Date(), 10), nowIso()).run();
-  return c.json({ changeToken: token, totpSecret: secret, otpauthUri: totpFor(secret, user.username).toString(), expiresAt: addMinutes(new Date(), 10) });
+// Security audit events
+secure.get('/events', async (c) => {
+  const events = await c.env.DB.prepare(
+    'SELECT id, event_type, success, user_agent, ip_prefix, detail, created_at FROM auth_events ORDER BY created_at DESC LIMIT 50'
+  ).all();
+  return c.json({ events: events.results || [] });
 });
 
-auth.post('/secure/authenticator/complete', async (c) => {
-  const user = c.get('user');
-  if (!hasRecentStepUp(user)) return apiError(c, 403, 'STEP_UP_REQUIRED', '此操作需要重新验证身份');
-  const parsed = z.object({ changeToken: z.string().min(32), code: otpSchema }).safeParse(await c.req.json().catch(() => null));
-  if (!parsed.success) return apiError(c, 422, 'INVALID_INPUT', '请输入新身份验证器的6位验证码');
-  const row = await c.env.DB.prepare(
-    'SELECT secret_cipher, secret_iv FROM authenticator_changes WHERE token_hash = ? AND user_id = ? AND expires_at > ?'
-  ).bind(await sha256(parsed.data.changeToken), user.id, nowIso()).first<{ secret_cipher: string; secret_iv: string }>();
-  if (!row) return apiError(c, 404, 'CHANGE_EXPIRED', '更换会话已经过期');
-  const secret = await decryptSecret(row.secret_cipher, row.secret_iv, c.env.ENCRYPTION_KEY);
-  const newCounter = totpCounter(secret, user.username, parsed.data.code);
-  if (newCounter === null) return apiError(c, 401, 'INVALID_TOTP', '验证码不正确');
-  const now = nowIso();
-  await c.env.DB.prepare('UPDATE authenticators SET secret_cipher = ?, secret_iv = ?, label = ?, updated_at = ?, last_used_counter = ? WHERE user_id = ?')
-    .bind(row.secret_cipher, row.secret_iv, user.username, now, newCounter, user.id).run();
-  await c.env.DB.prepare('DELETE FROM authenticator_changes WHERE user_id = ?').bind(user.id).run();
-  const codes = await replaceRecoveryCodes(c.env, user.id);
-  await c.env.DB.prepare('UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND token_hash != ? AND revoked_at IS NULL')
-    .bind(now, user.id, user.sessionHash).run();
-  await c.env.DB.prepare('UPDATE trusted_devices SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL').bind(now, user.id).run();
-  deleteCookie(c, deviceCookieName(c.env), { path: '/' });
-  await logAuthEvent(c, 'authenticator_changed', true);
-  return c.json({ ok: true, recoveryCodes: codes });
-});
-
-auth.post('/secure/recovery-codes', async (c) => {
-  const user = c.get('user');
-  if (!hasRecentStepUp(user)) return apiError(c, 403, 'STEP_UP_REQUIRED', '此操作需要重新验证身份');
-  const codes = await replaceRecoveryCodes(c.env, user.id);
-  await logAuthEvent(c, 'recovery_codes_regenerated', true);
-  return c.json({ recoveryCodes: codes });
-});
+auth.route('/secure', secure);
 
 export default auth;

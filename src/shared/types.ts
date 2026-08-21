@@ -10,6 +10,18 @@ export interface SessionUser {
   csrfToken: string;
 }
 
+export interface SecurityQuestion {
+  id: string;
+  question: string;
+  sortOrder: number;
+  createdAt?: string;
+}
+
+export interface SecurityQuestionInput {
+  question: string;
+  answer: string;
+}
+
 export interface Notebook {
   id: string;
   parentId: string | null;
@@ -63,14 +75,12 @@ export interface Attachment {
   createdAt: string;
 }
 
-export interface TrustedDevice {
+export interface SessionInfo {
   tokenHash: string;
-  name: string;
   userAgent: string;
   ipPrefix: string;
   createdAt: string;
-  lastUsedAt: string;
-  expiresAt: string;
+  lastSeenAt: string;
   current: boolean;
 }
 
@@ -83,4 +93,3 @@ export interface AuthEvent {
   detail: string;
   createdAt: string;
 }
-

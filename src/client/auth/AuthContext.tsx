@@ -2,8 +2,17 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useState, t
 import { api, jsonBody, setCsrfToken } from '../api';
 import { clearPrivateStorage } from '../offline';
 
-interface User { id: string; username: string; csrfToken: string }
-interface StatusResponse { initialized: boolean; authenticated: boolean; user: User | null }
+interface User {
+  id: string;
+  username: string;
+  csrfToken: string;
+}
+
+interface StatusResponse {
+  initialized: boolean;
+  authenticated: boolean;
+  user: User | null;
+}
 
 interface AuthContextValue {
   loading: boolean;
@@ -11,7 +20,7 @@ interface AuthContextValue {
   user: User | null;
   refresh: () => Promise<void>;
   acceptUser: (user: User) => void;
-  logout: (forgetDevice?: boolean) => Promise<void>;
+  logout: () => Promise<void>;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -39,16 +48,26 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
-  useEffect(() => { void refresh(); }, [refresh]);
+  useEffect(() => {
+    void refresh();
+  }, [refresh]);
 
-  const logout = useCallback(async (forgetDevice = false) => {
-    await api('/api/auth/secure/logout', { method: 'POST', ...jsonBody({ forgetDevice }) });
+  const logout = useCallback(async () => {
+    try {
+      await api('/api/auth/logout', { method: 'POST', ...jsonBody({}) });
+    } catch {
+      // Ignore network / token error on logout
+    }
     await clearPrivateStorage();
     setCsrfToken('');
     setUser(null);
   }, []);
 
-  const value = useMemo(() => ({ loading, initialized, user, refresh, acceptUser, logout }), [loading, initialized, user, refresh, acceptUser, logout]);
+  const value = useMemo(
+    () => ({ loading, initialized, user, refresh, acceptUser, logout }),
+    [loading, initialized, user, refresh, acceptUser, logout]
+  );
+
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }
 
@@ -57,4 +76,3 @@ export function useAuth() {
   if (!value) throw new Error('useAuth must be used inside AuthProvider');
   return value;
 }
-

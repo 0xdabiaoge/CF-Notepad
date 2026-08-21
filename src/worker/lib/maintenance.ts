@@ -92,8 +92,6 @@ export async function runRetention(env: Env): Promise<void> {
     env.DB.prepare("DELETE FROM note_revisions WHERE is_kept = 0 AND source = 'autosave' AND created_at < datetime('now', '-30 days') AND id NOT IN (SELECT MIN(id) FROM note_revisions GROUP BY note_id, date(created_at))"),
     env.DB.prepare("DELETE FROM sessions WHERE COALESCE(revoked_at, absolute_expires_at) < datetime('now', '-30 days')"),
     env.DB.prepare("DELETE FROM login_challenges WHERE expires_at < datetime('now')"),
-    env.DB.prepare("DELETE FROM setup_attempts WHERE expires_at < datetime('now')"),
-    env.DB.prepare("DELETE FROM authenticator_changes WHERE expires_at < datetime('now')"),
     env.DB.prepare("DELETE FROM auth_events WHERE created_at < datetime('now', '-365 days')")
   ]);
 }

@@ -1,12 +1,18 @@
 PRAGMA foreign_keys = ON;
 
-CREATE TABLE app_meta (
+CREATE TABLE IF NOT EXISTS app_meta (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
 
-CREATE TABLE users (
+CREATE TABLE IF NOT EXISTS app_settings (
+  key TEXT PRIMARY KEY,
+  value_json TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS users (
   id TEXT PRIMARY KEY,
   username TEXT NOT NULL UNIQUE COLLATE NOCASE,
   password_hash TEXT NOT NULL,
@@ -14,49 +20,34 @@ CREATE TABLE users (
   updated_at TEXT NOT NULL
 );
 
-CREATE TABLE authenticators (
+CREATE TABLE IF NOT EXISTS security_questions (
   id TEXT PRIMARY KEY,
-  user_id TEXT NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
-  secret_cipher TEXT NOT NULL,
-  secret_iv TEXT NOT NULL,
-  label TEXT NOT NULL,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  question TEXT NOT NULL,
+  answer_hash TEXT NOT NULL,
+  sort_order INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
 
-CREATE TABLE recovery_codes (
-  id TEXT PRIMARY KEY,
-  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  code_hash TEXT NOT NULL UNIQUE,
-  used_at TEXT,
-  created_at TEXT NOT NULL
-);
+CREATE INDEX IF NOT EXISTS idx_security_questions_user ON security_questions(user_id, sort_order);
 
-CREATE TABLE setup_attempts (
-  token_hash TEXT PRIMARY KEY,
-  username TEXT NOT NULL,
-  password_hash TEXT NOT NULL,
-  secret_cipher TEXT NOT NULL,
-  secret_iv TEXT NOT NULL,
-  expires_at TEXT NOT NULL,
-  created_at TEXT NOT NULL
-);
-
-CREATE TABLE login_challenges (
+CREATE TABLE IF NOT EXISTS login_challenges (
   token_hash TEXT PRIMARY KEY,
   user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  trusted_device_hash TEXT,
+  question_id TEXT NOT NULL REFERENCES security_questions(id) ON DELETE CASCADE,
   attempts INTEGER NOT NULL DEFAULT 0,
   expires_at TEXT NOT NULL,
   created_at TEXT NOT NULL
 );
 
-CREATE TABLE sessions (
+CREATE TABLE IF NOT EXISTS sessions (
   token_hash TEXT PRIMARY KEY,
   user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   csrf_token TEXT NOT NULL,
   user_agent TEXT NOT NULL DEFAULT '',
   ip_prefix TEXT NOT NULL DEFAULT '',
+  step_up_at TEXT,
   created_at TEXT NOT NULL,
   last_seen_at TEXT NOT NULL,
   idle_expires_at TEXT NOT NULL,
@@ -64,23 +55,9 @@ CREATE TABLE sessions (
   revoked_at TEXT
 );
 
-CREATE INDEX idx_sessions_user ON sessions(user_id, revoked_at, absolute_expires_at);
+CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id, revoked_at, absolute_expires_at);
 
-CREATE TABLE trusted_devices (
-  token_hash TEXT PRIMARY KEY,
-  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  name TEXT NOT NULL,
-  user_agent TEXT NOT NULL DEFAULT '',
-  ip_prefix TEXT NOT NULL DEFAULT '',
-  created_at TEXT NOT NULL,
-  last_used_at TEXT NOT NULL,
-  expires_at TEXT NOT NULL,
-  revoked_at TEXT
-);
-
-CREATE INDEX idx_trusted_devices_user ON trusted_devices(user_id, revoked_at, expires_at);
-
-CREATE TABLE auth_events (
+CREATE TABLE IF NOT EXISTS auth_events (
   id TEXT PRIMARY KEY,
   event_type TEXT NOT NULL,
   success INTEGER NOT NULL,
@@ -90,16 +67,16 @@ CREATE TABLE auth_events (
   created_at TEXT NOT NULL
 );
 
-CREATE INDEX idx_auth_events_created ON auth_events(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_auth_events_created ON auth_events(created_at DESC);
 
-CREATE TABLE rate_limits (
+CREATE TABLE IF NOT EXISTS rate_limits (
   key TEXT PRIMARY KEY,
   count INTEGER NOT NULL,
   window_started_at TEXT NOT NULL,
   blocked_until TEXT
 );
 
-CREATE TABLE notebooks (
+CREATE TABLE IF NOT EXISTS notebooks (
   id TEXT PRIMARY KEY,
   parent_id TEXT REFERENCES notebooks(id) ON DELETE SET NULL,
   name TEXT NOT NULL,
@@ -110,9 +87,17 @@ CREATE TABLE notebooks (
   updated_at TEXT NOT NULL
 );
 
-CREATE INDEX idx_notebooks_parent ON notebooks(parent_id, sort_order);
+CREATE INDEX IF NOT EXISTS idx_notebooks_parent ON notebooks(parent_id, sort_order);
 
-CREATE TABLE notes (
+CREATE TABLE IF NOT EXISTS tags (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+  color TEXT NOT NULL DEFAULT '#64748b',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS notes (
   id TEXT PRIMARY KEY,
   notebook_id TEXT REFERENCES notebooks(id) ON DELETE SET NULL,
   title TEXT NOT NULL DEFAULT '',
@@ -130,18 +115,18 @@ CREATE TABLE notes (
   updated_at TEXT NOT NULL
 );
 
-CREATE INDEX idx_notes_updated ON notes(deleted_at, is_archived, updated_at DESC);
-CREATE INDEX idx_notes_notebook ON notes(notebook_id, deleted_at, updated_at DESC);
-CREATE INDEX idx_notes_note_date ON notes(note_date);
+CREATE INDEX IF NOT EXISTS idx_notes_updated ON notes(deleted_at, is_archived, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_notes_notebook ON notes(notebook_id, deleted_at, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_notes_note_date ON notes(note_date);
 
-CREATE VIRTUAL TABLE notes_fts USING fts5(
+CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(
   note_id UNINDEXED,
   title,
   content_text,
   tokenize='trigram'
 );
 
-CREATE TABLE note_revisions (
+CREATE TABLE IF NOT EXISTS note_revisions (
   id TEXT PRIMARY KEY,
   note_id TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
   title TEXT NOT NULL,
@@ -154,25 +139,17 @@ CREATE TABLE note_revisions (
   created_at TEXT NOT NULL
 );
 
-CREATE INDEX idx_revisions_note ON note_revisions(note_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_revisions_note ON note_revisions(note_id, created_at DESC);
 
-CREATE TABLE tags (
-  id TEXT PRIMARY KEY,
-  name TEXT NOT NULL UNIQUE COLLATE NOCASE,
-  color TEXT NOT NULL DEFAULT '#64748b',
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);
-
-CREATE TABLE note_tags (
+CREATE TABLE IF NOT EXISTS note_tags (
   note_id TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
   tag_id TEXT NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
   PRIMARY KEY (note_id, tag_id)
 );
 
-CREATE INDEX idx_note_tags_tag ON note_tags(tag_id, note_id);
+CREATE INDEX IF NOT EXISTS idx_note_tags_tag ON note_tags(tag_id, note_id);
 
-CREATE TABLE attachments (
+CREATE TABLE IF NOT EXISTS attachments (
   id TEXT PRIMARY KEY,
   note_id TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
   object_key TEXT NOT NULL UNIQUE,
@@ -184,9 +161,9 @@ CREATE TABLE attachments (
   deleted_at TEXT
 );
 
-CREATE INDEX idx_attachments_note ON attachments(note_id, deleted_at);
+CREATE INDEX IF NOT EXISTS idx_attachments_note ON attachments(note_id, deleted_at);
 
-CREATE TABLE templates (
+CREATE TABLE IF NOT EXISTS templates (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
   description TEXT NOT NULL DEFAULT '',
@@ -199,7 +176,7 @@ CREATE TABLE templates (
   updated_at TEXT NOT NULL
 );
 
-CREATE TABLE tasks (
+CREATE TABLE IF NOT EXISTS tasks (
   id TEXT PRIMARY KEY,
   note_id TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
   block_id TEXT NOT NULL,
@@ -212,9 +189,9 @@ CREATE TABLE tasks (
   UNIQUE(note_id, block_id)
 );
 
-CREATE INDEX idx_tasks_due ON tasks(is_completed, due_at);
+CREATE INDEX IF NOT EXISTS idx_tasks_due ON tasks(is_completed, due_at);
 
-CREATE TABLE reminders (
+CREATE TABLE IF NOT EXISTS reminders (
   id TEXT PRIMARY KEY,
   note_id TEXT REFERENCES notes(id) ON DELETE CASCADE,
   task_id TEXT REFERENCES tasks(id) ON DELETE CASCADE,
@@ -227,9 +204,9 @@ CREATE TABLE reminders (
   CHECK (note_id IS NOT NULL OR task_id IS NOT NULL)
 );
 
-CREATE INDEX idx_reminders_due ON reminders(status, remind_at);
+CREATE INDEX IF NOT EXISTS idx_reminders_due ON reminders(status, remind_at);
 
-CREATE TABLE saved_views (
+CREATE TABLE IF NOT EXISTS saved_views (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
   filters_json TEXT NOT NULL,
@@ -238,13 +215,7 @@ CREATE TABLE saved_views (
   updated_at TEXT NOT NULL
 );
 
-CREATE TABLE app_settings (
-  key TEXT PRIMARY KEY,
-  value_json TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);
-
-CREATE TABLE backup_runs (
+CREATE TABLE IF NOT EXISTS backup_runs (
   id TEXT PRIMARY KEY,
   object_key TEXT,
   status TEXT NOT NULL,
@@ -255,4 +226,4 @@ CREATE TABLE backup_runs (
   completed_at TEXT
 );
 
-CREATE INDEX idx_backup_runs_started ON backup_runs(started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_backup_runs_started ON backup_runs(started_at DESC);

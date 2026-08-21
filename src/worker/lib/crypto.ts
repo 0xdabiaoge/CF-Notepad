@@ -50,6 +50,18 @@ export async function verifyPassword(encoded: string, password: string): Promise
   return constantTimeEqual(expected, actual);
 }
 
+export function normalizeAnswer(answer: string): string {
+  return answer.trim().toLowerCase();
+}
+
+export async function hashAnswer(answer: string): Promise<string> {
+  return hashPassword(normalizeAnswer(answer));
+}
+
+export async function verifyAnswer(hash: string, answer: string): Promise<boolean> {
+  return verifyPassword(hash, normalizeAnswer(answer));
+}
+
 export function constantTimeEqual(left: Uint8Array, right: Uint8Array): boolean {
   if (left.length !== right.length) return false;
   let difference = 0;
@@ -83,11 +95,4 @@ export async function decryptSecret(cipher: string, iv: string, rawKey: string):
     asArrayBuffer(base64UrlToBytes(cipher))
   );
   return decoder.decode(plain);
-}
-
-export function generateRecoveryCodes(count = 10): string[] {
-  return Array.from({ length: count }, () => {
-    const raw = randomToken(9).toUpperCase().replaceAll('-', 'A').replaceAll('_', 'B').slice(0, 12);
-    return `${raw.slice(0, 4)}-${raw.slice(4, 8)}-${raw.slice(8, 12)}`;
-  });
 }

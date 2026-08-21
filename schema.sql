@@ -18,48 +18,22 @@ CREATE TABLE IF NOT EXISTS users (
   updated_at TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS authenticators (
+CREATE TABLE IF NOT EXISTS security_questions (
   id TEXT PRIMARY KEY,
-  user_id TEXT NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
-  secret_cipher TEXT NOT NULL,
-  secret_iv TEXT NOT NULL,
-  label TEXT NOT NULL,
-  last_used_counter INTEGER,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  question TEXT NOT NULL,
+  answer_hash TEXT NOT NULL,
+  sort_order INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS authenticator_changes (
-  token_hash TEXT PRIMARY KEY,
-  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  secret_cipher TEXT NOT NULL,
-  secret_iv TEXT NOT NULL,
-  expires_at TEXT NOT NULL,
-  created_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS recovery_codes (
-  id TEXT PRIMARY KEY,
-  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  code_hash TEXT NOT NULL UNIQUE,
-  used_at TEXT,
-  created_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS setup_attempts (
-  token_hash TEXT PRIMARY KEY,
-  username TEXT NOT NULL,
-  password_hash TEXT NOT NULL,
-  secret_cipher TEXT NOT NULL,
-  secret_iv TEXT NOT NULL,
-  expires_at TEXT NOT NULL,
-  created_at TEXT NOT NULL
-);
+CREATE INDEX IF NOT EXISTS idx_security_questions_user ON security_questions(user_id, sort_order);
 
 CREATE TABLE IF NOT EXISTS login_challenges (
   token_hash TEXT PRIMARY KEY,
   user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  trusted_device_hash TEXT,
+  question_id TEXT NOT NULL REFERENCES security_questions(id) ON DELETE CASCADE,
   attempts INTEGER NOT NULL DEFAULT 0,
   expires_at TEXT NOT NULL,
   created_at TEXT NOT NULL
@@ -80,20 +54,6 @@ CREATE TABLE IF NOT EXISTS sessions (
 );
 
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id, revoked_at, absolute_expires_at);
-
-CREATE TABLE IF NOT EXISTS trusted_devices (
-  token_hash TEXT PRIMARY KEY,
-  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  name TEXT NOT NULL,
-  user_agent TEXT NOT NULL DEFAULT '',
-  ip_prefix TEXT NOT NULL DEFAULT '',
-  created_at TEXT NOT NULL,
-  last_used_at TEXT NOT NULL,
-  expires_at TEXT NOT NULL,
-  revoked_at TEXT
-);
-
-CREATE INDEX IF NOT EXISTS idx_trusted_devices_user ON trusted_devices(user_id, revoked_at, expires_at);
 
 CREATE TABLE IF NOT EXISTS auth_events (
   id TEXT PRIMARY KEY,

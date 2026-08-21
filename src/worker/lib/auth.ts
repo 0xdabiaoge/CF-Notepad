@@ -1,5 +1,5 @@
 import type { Context, Next } from 'hono';
-import { getCookie, setCookie } from 'hono/cookie';
+import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
 import { addDays, clientIp, nowIso, userAgent } from './http';
 import { randomToken, sha256 } from './crypto';
 
@@ -90,6 +90,12 @@ export async function createSession(c: Context<AppEnv>, userId: string): Promise
     maxAge: absoluteDays * 86_400
   });
   return { csrfToken };
+}
+
+export async function revokeAllSessions(c: Context<AppEnv>, userId: string): Promise<void> {
+  await c.env.DB.prepare('UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL')
+    .bind(nowIso(), userId).run();
+  deleteCookie(c, sessionCookieName(c.env), { path: '/' });
 }
 
 export async function logAuthEvent(c: Context<AppEnv>, eventType: string, success: boolean, detail = ''): Promise<void> {
